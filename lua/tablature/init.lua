@@ -298,9 +298,13 @@ end
 -- bogus undo step. Returns true iff every element of `a` and `b` is the
 -- same string at the same index.
 local function _lines_equal(a, b)
-  if #a ~= #b then return false end
+  if #a ~= #b then
+    return false
+  end
   for i = 1, #a do
-    if a[i] ~= b[i] then return false end
+    if a[i] ~= b[i] then
+      return false
+    end
   end
   return true
 end
