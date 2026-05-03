@@ -1,0 +1,474 @@
+*tablature.txt*  Plain-text table re-alignment for Neovim
+
+==============================================================================
+CONTENTS                                                  *tablature-contents*
+
+  1. Introduction ......................... |tablature-intro|
+  2. Features ............................. |tablature-features|
+  3. Requirements ......................... |tablature-requirements|
+  4. Install .............................. |tablature-install|
+  5. Setup ................................ |tablature-setup|
+  6. Commands ............................. |tablature-commands|
+  7. Recommended keymaps .................. |tablature-keymaps|
+  8. Dialects ............................. |tablature-dialects|
+  9. API .................................. |tablature-api|
+     9.1 Pure functions ................... |tablature-api-pure|
+     9.2 Buffer operations ................ |tablature-api-buffer|
+     9.3 attach() ......................... |tablature-api-attach|
+     9.4 in_table() ....................... |tablature-api-in-table|
+ 10. Integration with autocomplete ........ |tablature-integration|
+     10.1 nvim-cmp ........................ |tablature-integration-cmp|
+     10.2 blink.cmp ....................... |tablature-integration-blink|
+     10.3 Copilot / snippet engines ....... |tablature-integration-copilot|
+     10.4 <CR> / <M-CR> ................... |tablature-integration-cr|
+ 11. Troubleshooting ...................... |tablature-troubleshooting|
+ 12. Performance .......................... |tablature-performance|
+
+==============================================================================
+1. Introduction                                              *tablature-intro*
+
+`tablature.nvim` is a Neovim plugin for editing plain-text tables.
+Press <Tab> to realign, navigate, sort, insert / delete rows and
+columns, convert between dialects, import / export CSV. Works with
+org, Markdown, AsciiDoc, Jira, RST grid, and RST simple formats.
+
+==============================================================================
+2. Features                                               *tablature-features*
+
+- Six dialects: |tablature-dialects|
+- All structural ops: realign, Tab/S-Tab navigation, insert / delete /
+  move row, insert / delete / move column, sort by column, promote /
+  demote header, copy cell from row above, edit cell in popup,
+  CSV/TSV import/export, dialect convert.
+- CJK and emoji width-aware via |strdisplaywidth()|.
+- Multi-line and column-spanning cells in `rst-grid`.
+- No keymap clobbering: opt-in autocomplete fallback so plugins like
+  nvim-cmp / blink.cmp / Copilot keep working.
+- Pure transforms: |tablature.parse()| / |tablature.align()| are pure
+  functions over buffer lines and parsed rows; suitable for tests,
+  exporters, formatters.
+
+==============================================================================
+3. Requirements                                       *tablature-requirements*
+
+Neovim 0.9+ (uses |nvim_open_win()| `title` for the cell editor
+popup).
+
+==============================================================================
+4. Install                                                 *tablature-install*
+
+The plugin registers `:Tablature*` user commands at startup. Tab/S-Tab
+keymaps are opt-in via `setup()` or a manual |tablature.attach()|
+call so existing <Tab> handlers (cmp / Copilot / snippets) aren't
+clobbered without permission.
+
+With lazy.nvim — when you do NOT have a <Tab> handler from a
+completion plugin (no nvim-cmp, blink.cmp, Copilot, etc.):
+>lua
+    {
+      "sakakibara/tablature.nvim",
+      ft = { "org", "markdown", "rst", "asciidoc" },
+      opts = {},  -- triggers tablature.setup({}); auto-attaches Tab
+    }
+<
+With lazy.nvim — when you DO have a Tab handler from a completion
+plugin (the common case):
+>lua
+    {
+      "sakakibara/tablature.nvim",
+      ft = { "org", "markdown", "rst", "asciidoc" },
+      -- no `opts`: tablature does NOT install Tab/S-Tab keymaps.
+      -- :Tablature* commands still work; wire your cmp/blink Tab to
+      -- call require("tablature").tab() first — see
+      -- |tablature-integration|.
+    }
+<
+With packer.nvim:
+>lua
+    use({ "sakakibara/tablature.nvim",
+      config = function() require("tablature").setup({}) end })
+<
+With paq:
+>lua
+    require("paq")({ "sakakibara/tablature.nvim" })
+    require("tablature").setup({})  -- somewhere in init.lua
+<
+The `opts = {}` shortcut is a lazy.nvim-only convention. Other plugin
+managers need an explicit `require("tablature").setup(...)` call. The
+`:Tablature*` commands work without `setup()`.
+
+==============================================================================
+5. Setup                                                     *tablature-setup*
+
+`tablature.setup({opts})`                                  *tablature.setup()*
+    Install a |FileType| autocmd that calls |tablature.attach()| on
+    the listed filetypes. Calling `setup()` is OPTIONAL — every
+    operation works without it; only Tab / S-Tab keymaps need
+    `attach()`.
+>lua
+    require("tablature").setup({
+      -- Filetypes to auto-attach to. Pass `{}` to disable
+      -- auto-attach entirely; the :Tablature* commands still work.
+      filetypes = { "org", "markdown", "rst", "asciidoc" },
+
+      -- Per-filetype dialect override (default is "any" → autodetect).
+      dialects = {
+        rst = "rst-grid",
+      },
+
+      -- Extra opts merged into every attach() call.
+      attach = {
+        on_tab_fallback = function()
+          vim.api.nvim_feedkeys(
+            vim.api.nvim_replace_termcodes("<C-V><Tab>", true, false, true),
+            "n", false)
+        end,
+        on_shift_tab_fallback = function() end,
+      },
+    })
+<
+
+==============================================================================
+6. Commands                                               *tablature-commands*
+
+Registered globally at vim startup. No `setup()` required.
+
+`:TablatureRealign`                                        *:TablatureRealign*
+    Re-align the table containing the cursor.
+
+`:TablatureSort[!]`                                           *:TablatureSort*
+    Sort rows by the cursor's column (ascending). `!` for descending.
+
+`:TablatureConvert {dialect}`                              *:TablatureConvert*
+    Convert the table at cursor to another dialect.
+
+`:TablaturePromoteHeader`                            *:TablaturePromoteHeader*
+    Mark the current row as a header.
+
+`:TablatureDemoteHeader`                              *:TablatureDemoteHeader*
+    Demote the current header back to a data row.
+
+`:TablatureEditCell`                                      *:TablatureEditCell*
+    Edit the cell at the cursor in a floating popup. <CR>/<C-s>
+    writes back, <Esc> cancels.
+
+`:TablatureImportCsv {path}`                             *:TablatureImportCsv*
+    Insert a CSV/TSV file as a table at the cursor.
+
+`:TablatureExportCsv {path}`                             *:TablatureExportCsv*
+    Export the table at cursor to CSV/TSV.
+
+==============================================================================
+7. Recommended keymaps                                     *tablature-keymaps*
+
+Many useful operations don't have user commands (insert / delete /
+move row+col, copy-cell-down, etc.) — they're called as Lua functions
+so you can wire them to any keys you like.
+
+For "Emacs-style" region-aware bindings — keys like <M-j> that act on
+a row only when the cursor is inside a table and stay out of the way
+otherwise — guard each binding with |tablature.in_table()|. It's a
+fast predicate (reads only the current line plus a handful of
+neighbours, never the full buffer) so it's safe on every keypress.
+>lua
+    local tab = require("tablature")
+    local function in_table_or(action, fallback)
+      return function()
+        if tab.in_table() then action()
+        elseif fallback then fallback() end
+      end
+    end
+
+    -- Move row / column with M-hjkl. Outside a table, fall through
+    -- to your usual M-j (e.g. window nav).
+    vim.keymap.set("n", "<M-j>", in_table_or(tab.move_row_down,
+      function() vim.cmd("wincmd j") end))
+    vim.keymap.set("n", "<M-k>", in_table_or(tab.move_row_up,
+      function() vim.cmd("wincmd k") end))
+    vim.keymap.set("n", "<M-h>", in_table_or(tab.move_column_left,
+      function() vim.cmd("wincmd h") end))
+    vim.keymap.set("n", "<M-l>", in_table_or(tab.move_column_right,
+      function() vim.cmd("wincmd l") end))
+
+    -- Insert / delete row + column.
+    vim.keymap.set("n", "<Leader>tra",
+      function() tab.insert_row_below() end)
+    vim.keymap.set("n", "<Leader>trA",
+      function() tab.insert_row_above() end)
+    vim.keymap.set("n", "<Leader>trd",
+      function() tab.delete_row() end)
+    vim.keymap.set("n", "<Leader>tca",
+      function() tab.insert_column_right() end)
+    vim.keymap.set("n", "<Leader>tcA",
+      function() tab.insert_column_left() end)
+    vim.keymap.set("n", "<Leader>tcd",
+      function() tab.delete_column() end)
+
+    -- Cell-level UX.
+    vim.keymap.set({ "n", "i" }, "<S-Down>",
+      in_table_or(tab.copy_cell_down))
+    vim.keymap.set("n", "<Leader>te",
+      function() tab.edit_cell() end)
+<
+If you also use |organ.nvim|, swap the table-move bindings to
+<M-S-hjkl> — organ uses <M-hjkl> for headline movement, and that
+conflict can't be resolved by region-awareness alone (both fire
+inside an org buffer). <M-S-hjkl> matches Emacs org-mode's tradition.
+Caveat: not all terminals send a distinct byte sequence for
+Alt+Shift+letter (kitty / wezterm / GUI Neovim do; default macOS
+Terminal.app and Linux console may not).
+
+==============================================================================
+8. Dialects                                               *tablature-dialects*
+
+Pass `opts.dialect` to any function to force a specific format. `any`
+(the default) autodetects from the buffer.
+>
+    org           | a |---+---| b |   with optional <l>/<r>/<c> markers
+                                       in row 2
+
+    markdown      | a |-------| b |   with :--- / ---: / :---: alignment
+                                       in the separator row
+
+    asciidoc      |===                 block delimiter; cells use single |
+                  | a | b |
+                  |===
+
+    jira          ||header||row||      header rows use double |, data rows
+                  | a | b |             use single |
+
+    rst-grid      +---+---+             multi-line + column-spanning cells
+                  | a | b |             supported
+                  +---+---+
+
+    rst-simple    =====  =====          space-aligned cells, ===/---
+                   a      b              separators
+                  =====  =====
+
+    any           autodetect (default)
+<
+
+==============================================================================
+9. API                                                         *tablature-api*
+
+------------------------------------------------------------------------------
+9.1 Pure functions                                        *tablature-api-pure*
+
+`tablature.parse({lines}, {line}, {opts})`                 *tablature.parse()*
+    Parse the table containing `line`. Returns a table:
+        {
+          start_line, end_line,    -- 1-based line indices
+          indent,                  -- leading whitespace string
+          rows = { {cells, sep, ...}, ... },
+          dialect, format,
+        }
+    or `nil` if `line` is not in a table.
+
+`tablature.align({rows}, {indent}, {opts})`                *tablature.align()*
+    Render rows back to a list of buffer lines.
+
+`tablature.ops`                                                *tablature.ops*
+    Pure-function transforms — `insert_row_below({rows}, {idx})`,
+    etc. Useful for tests and exporters that want pure transforms
+    without buffer side effects.
+
+`tablature.io`                                                  *tablature.io*
+    CSV/TSV parse, serialise, and dialect convert helpers.
+
+------------------------------------------------------------------------------
+9.2 Buffer operations                                   *tablature-api-buffer*
+
+All operations take `(bufnr?, line?, opts?)` and operate on the table
+containing `line` (default: cursor line). Each returns `true` on
+success, `false` if the cursor isn't in a table.
+
+`tablature.realign()`                                    *tablature.realign()*
+`tablature.tab()`                                            *tablature.tab()*
+`tablature.shift_tab()`                                *tablature.shift_tab()*
+`tablature.cr()`                                              *tablature.cr()*
+
+`tablature.insert_row_above()`                  *tablature.insert_row_above()*
+`tablature.insert_row_below()`                  *tablature.insert_row_below()*
+`tablature.delete_row()`                              *tablature.delete_row()*
+`tablature.move_row_up()`                            *tablature.move_row_up()*
+`tablature.move_row_down()`                        *tablature.move_row_down()*
+
+`tablature.insert_column_left()`              *tablature.insert_column_left()*
+`tablature.insert_column_right()`            *tablature.insert_column_right()*
+`tablature.delete_column()`                        *tablature.delete_column()*
+`tablature.move_column_left()`                  *tablature.move_column_left()*
+`tablature.move_column_right()`                *tablature.move_column_right()*
+
+`tablature.sort()`                                          *tablature.sort()*
+    `opts.col` — column index (default: cursor column)
+    `opts.dir = "asc"|"desc"` (default: asc)
+    `opts.mode = "auto"|"numeric"|"alpha"` (default: auto)
+
+`tablature.promote_to_header()`                *tablature.promote_to_header()*
+`tablature.demote_from_header()`              *tablature.demote_from_header()*
+`tablature.copy_cell_down()`                      *tablature.copy_cell_down()*
+`tablature.edit_cell()`                                *tablature.edit_cell()*
+`tablature.convert()`                                    *tablature.convert()*
+`tablature.import_csv()`                              *tablature.import_csv()*
+`tablature.export_csv()`                              *tablature.export_csv()*
+
+------------------------------------------------------------------------------
+9.3 attach()                                            *tablature-api-attach*
+
+`tablature.attach({bufnr}, {opts})`                       *tablature.attach()*
+    Buffer-local <Tab> / <S-Tab> mappings.
+    `opts.dialect`               — force a dialect for this buffer.
+    `opts.on_tab_fallback`       — function called when <Tab> fires
+                                   outside a table (default: feed
+                                   literal <Tab>).
+    `opts.on_shift_tab_fallback` — same for <S-Tab>.
+
+    Do NOT call attach() if you already have a custom <Tab> handler
+    (nvim-cmp, copilot). See |tablature-integration|.
+
+------------------------------------------------------------------------------
+9.4 in_table()                                        *tablature-api-in-table*
+
+`tablature.in_table({bufnr}, {line}, {opts})`           *tablature.in_table()*
+    Fast predicate: returns `true` if `line` (default: cursor line)
+    is inside a table. Reads only the current buffer line plus a
+    bounded number of neighbours (for `rst-simple` band detection)
+    — never the full buffer. Safe to call on every keypress in a
+    region-aware keymap.
+
+==============================================================================
+10. Integration with autocomplete                      *tablature-integration*
+
+If you have a <Tab> handler from cmp / blink / Copilot / a snippet
+engine, install tablature without `opts = {}` and chain
+|tablature.tab()| into your own Tab handler so it runs first when the
+cursor is in a table.
+
+------------------------------------------------------------------------------
+10.1 nvim-cmp                                      *tablature-integration-cmp*
+>lua
+    local cmp = require("cmp")
+    cmp.setup({
+      mapping = cmp.mapping.preset.insert({
+        ["<Tab>"] = cmp.mapping(function(fallback)
+          if require("tablature").tab() then return end
+          if cmp.visible() then cmp.select_next_item()
+          else fallback() end
+        end, { "i", "s" }),
+
+        ["<S-Tab>"] = cmp.mapping(function(fallback)
+          if require("tablature").shift_tab() then return end
+          if cmp.visible() then cmp.select_prev_item()
+          else fallback() end
+        end, { "i", "s" }),
+      }),
+    })
+<
+
+------------------------------------------------------------------------------
+10.2 blink.cmp                                   *tablature-integration-blink*
+
+`blink.cmp` keymap entries are lists of handlers; a function
+returning `true` claims the keypress, `false` / `nil` falls through:
+>lua
+    require("blink.cmp").setup({
+      keymap = {
+        preset = "super-tab",  -- or "default", "enter"
+        ["<Tab>"] = {
+          function() return require("tablature").tab() end,
+          "select_next", "snippet_forward", "fallback",
+        },
+        ["<S-Tab>"] = {
+          function() return require("tablature").shift_tab() end,
+          "select_prev", "snippet_backward", "fallback",
+        },
+      },
+    })
+<
+
+------------------------------------------------------------------------------
+10.3 Copilot / snippet engines                 *tablature-integration-copilot*
+
+Same pattern: in your <Tab> mapping, call `tablature.tab()` first;
+if it returns `false`, fall through to the next handler.
+
+------------------------------------------------------------------------------
+10.4 <CR> / <M-CR>                                  *tablature-integration-cr*
+>lua
+    vim.keymap.set("i", "<CR>", function()
+      if require("tablature").cr() then return end
+      return vim.fn.feedkeys(
+        vim.api.nvim_replace_termcodes("<CR>", true, false, true), "n")
+    end)
+<
+
+==============================================================================
+11. Troubleshooting                                *tablature-troubleshooting*
+
+Tab doesn't move between cells~
+
+You're probably missing the keymap. Either call `setup({})` (and
+re-open the file so the FileType autocmd fires), or chain
+`tablature.tab()` into your existing Tab handler — see
+|tablature-integration|.
+
+Tab works in tables but breaks completion outside tables~
+
+You called `setup({})` with default filetypes. That installs an
+unconditional buffer-local <Tab> mapping that shadows your cmp /
+blink global mapping. Either pass `filetypes = {}` to disable
+auto-attach and wire Tab via your completion config, or pass an
+`attach.on_tab_fallback` that triggers your completion when Tab fires
+outside a table.
+
+`tablature.tab()` returns false even though the cursor is in a table~
+
+Make sure the dialect is correct. `tablature.tab()` defaults to
+autodetect, but if your table has unusual whitespace it may not
+match. Pass `{ dialect = "markdown" }` (or whichever) explicitly.
+
+Realign messes up CJK / emoji column widths~
+
+Make sure your terminal's |'ambiwidth'| setting matches your font.
+Tablature uses |strdisplaywidth()| which respects 'ambiwidth'. If
+columns are off by 1 for CJK, set `:set ambiwidth=double`.
+
+`:TablatureRealign` says "not in a table"~
+
+The cursor must be on a line that's part of the table — a data row,
+a separator, or a border for `rst-grid`. For `rst-simple` the cursor
+must be inside the `=====` band.
+
+Big tables (10k+ rows) feel slow on Tab~
+
+Realign is O(rows × cols) — a 10k-row table with 20 cols takes
+~400ms per realign on Apple silicon. For tables that big, consider
+editing the source format (CSV, JSON) and only realigning when
+needed.
+
+==============================================================================
+12. Performance                                        *tablature-performance*
+
+Several layers of optimisation:
+
+- Bounded buffer reads — for buffers > 8k lines, |tablature.realign()|
+  reads a ~4k-line window around the cursor instead of the whole
+  buffer. A 5-row table embedded in a 50k-line file realigns in
+  <0.2 ms instead of scaling with buffer size.
+- Fast |tablature.in_table()| predicate — used to short-circuit
+  operations before the heavier parse.
+- ASCII fast-path for cell width math (byte length, skipping
+  |strdisplaywidth()|). CJK and emoji still go through
+  |strdisplaywidth()| for correctness.
+- Single-pass column-count + width in |tablature.align()|. Replaces
+  three iterations over rows with one.
+- Byte-level cell splitting instead of `gmatch`-based pattern
+  matching, JIT-friendly.
+
+Indicative numbers — `nvim --headless -l scripts/bench.lua N M`:
+
+    100 rows × 5 cols       <1 ms / call
+    1,000 rows × 10 cols    ~7 ms / call
+    10,000 rows × 20 cols   ~350 ms / call
+
+vim:tw=78:et:ft=help:norl:
