@@ -61,22 +61,16 @@ If you **do** have a Tab handler from a completion plugin
 }
 ```
 
-### With [packer.nvim](https://github.com/wbthomason/packer.nvim), [paq](https://github.com/savq/paq-nvim), [mini.deps](https://github.com/echasnovski/mini.deps), or manual
+### With `vim.pack` (Neovim 0.12+)
 
 ```lua
--- packer
-use({ "sakakibara/tablature.nvim", config = function()
-  require("tablature").setup({})
-end })
-
--- paq
-require("paq")({ "sakakibara/tablature.nvim" })
-require("tablature").setup({})  -- call somewhere in init.lua
+vim.pack.add({ "https://github.com/sakakibara/tablature.nvim" })
+require("tablature").setup({})
 ```
 
-The `opts = {}` shortcut is a lazy.nvim-only convention. Other plugin
-managers need an explicit `require("tablature").setup(...)` call. (The
-`:Tablature*` commands work without `setup()`.)
+The `opts = {}` shortcut is a lazy.nvim-only convention; with
+`vim.pack` you call `require("tablature").setup(...)` explicitly. The
+`:Tablature*` commands work without `setup()`.
 
 ## Setup
 
