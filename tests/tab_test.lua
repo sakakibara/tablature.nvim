@@ -87,5 +87,46 @@ do
   end)
 end
 
+do
+  with_win({
+    "| a | b |",
+    "|---|---|",
+    "| 1 | 2 |",
+    "AFTER TABLE — must remain intact",
+    "another after-table line",
+  }, { 3, 7 }, function(buf)
+    assert(t.tab(buf))
+    local out = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    assert(#out == 6, "got " .. #out .. " lines, expected 6")
+    assert(out[4]:match("^|%s+|%s+|$"), "row 4 is the new empty row, got: " .. out[4])
+    assert(out[5] == "AFTER TABLE — must remain intact", "row 5 intact, got: " .. out[5])
+    assert(out[6] == "another after-table line", "row 6 intact, got: " .. out[6])
+  end)
+end
+
+do
+  with_win({
+    "| aaa | bbb |",
+    "|-----|-----|",
+    "| 1   | 2   |",
+  }, { 3, 2 }, function(buf)
+    local before = vim.fn.changenr()
+    assert(t.tab(buf))
+    assert(vim.fn.changenr() == before, "navigation tab must not create an undo step")
+  end)
+end
+
+do
+  with_win({
+    "| aaa | bbb |",
+    "|-----|-----|",
+    "| 1   | 2   |",
+  }, { 3, 8 }, function(buf)
+    local before = vim.fn.changenr()
+    assert(t.shift_tab(buf))
+    assert(vim.fn.changenr() == before, "navigation shift_tab must not create an undo step")
+  end)
+end
+
 io.write("tablature tab ok\n")
 os.exit(0)

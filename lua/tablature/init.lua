@@ -294,6 +294,17 @@ local function col_count_of(rows)
   return cc > 0 and cc or 1
 end
 
+-- Used to skip a no-op nvim_buf_set_lines that would otherwise create a
+-- bogus undo step. Returns true iff every element of `a` and `b` is the
+-- same string at the same index.
+local function _lines_equal(a, b)
+  if #a ~= #b then return false end
+  for i = 1, #a do
+    if a[i] ~= b[i] then return false end
+  end
+  return true
+end
+
 local function find_data_row(rows, idx, dir)
   local i = idx + dir
   while rows[i] do
@@ -320,7 +331,13 @@ function M.tab(bufnr, opts)
 
   local sub_opts = setmetatable({ dialect = t.dialect }, { __index = opts })
   local new_lines = M.align(t.rows, t.indent, sub_opts)
-  vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line, false, new_lines)
+  -- Skip the buf_set_lines if the realigned content is identical to what's
+  -- already in the buffer — otherwise pure-navigation Tabs (cursor moves
+  -- between cells, no edit) accumulate undo steps for a no-op replacement.
+  local existing = vim.api.nvim_buf_get_lines(bufnr, t.start_line - 1, t.end_line, false)
+  if not _lines_equal(existing, new_lines) then
+    vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line, false, new_lines)
+  end
 
   local row_idx = lnum - t.start_line + 1
   if row_idx < 1 or row_idx > #t.rows then
@@ -353,7 +370,9 @@ function M.tab(bufnr, opts)
         end
         t.rows[#t.rows + 1] = empty
         new_lines = M.align(t.rows, t.indent, sub_opts)
-        vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line + 1, false, new_lines)
+        -- Replace the table's range only — `t.end_line + 1` would also
+        -- replace the line AFTER the table, clobbering it.
+        vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line, false, new_lines)
         target_row, target_cell = #t.rows, 1
       else
         return true
@@ -383,7 +402,11 @@ function M.shift_tab(bufnr, opts)
 
   local sub_opts = setmetatable({ dialect = t.dialect }, { __index = opts })
   local new_lines = M.align(t.rows, t.indent, sub_opts)
-  vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line, false, new_lines)
+  -- Same no-op-undo guard as M.tab.
+  local existing = vim.api.nvim_buf_get_lines(bufnr, t.start_line - 1, t.end_line, false)
+  if not _lines_equal(existing, new_lines) then
+    vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line, false, new_lines)
+  end
 
   local row_idx = lnum - t.start_line + 1
   if row_idx < 1 or row_idx > #t.rows then
