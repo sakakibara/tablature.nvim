@@ -210,7 +210,7 @@ neighbours, never the full buffer) so it's safe on every keypress.
     vim.keymap.set("n", "<Leader>te",
       function() tab.edit_cell() end)
 <
-If you also use |organ.nvim|, swap the table-move bindings to
+If you also use organ.nvim, swap the table-move bindings to
 <M-S-hjkl> — organ uses <M-hjkl> for headline movement, and that
 conflict can't be resolved by region-awareness alone (both fire
 inside an org buffer). <M-S-hjkl> matches Emacs org-mode's tradition.
@@ -429,7 +429,7 @@ match. Pass `{ dialect = "markdown" }` (or whichever) explicitly.
 
 Realign messes up CJK / emoji column widths~
 
-Make sure your terminal's |'ambiwidth'| setting matches your font.
+Make sure your terminal's 'ambiwidth' setting matches your font.
 Tablature uses |strdisplaywidth()| which respects 'ambiwidth'. If
 columns are off by 1 for CJK, set `:set ambiwidth=double`.
 
