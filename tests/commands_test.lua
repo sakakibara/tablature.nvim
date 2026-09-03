@@ -70,6 +70,16 @@ do
   vim.api.nvim_buf_delete(buf, { force = true })
 end
 
+do
+  -- The command passes bufnr 0, which must still resolve the cursor column.
+  local buf = buf_with({ "| a | 3 |", "| b | 1 |", "| c | 2 |" })
+  vim.api.nvim_win_set_cursor(0, { 1, 6 })
+  vim.cmd("TablatureSort")
+  local out = lines_of(buf)
+  assert(out[1]:find("b") and out[3]:find("a"), "sorted by column 2: " .. out[1])
+  vim.api.nvim_buf_delete(buf, { force = true })
+end
+
 -- ---------------------------------------------------------------------------
 -- :TablatureConvert org → markdown.
 

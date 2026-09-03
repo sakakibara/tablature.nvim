@@ -41,7 +41,8 @@ org, Markdown, AsciiDoc, Jira, RST grid, and RST simple formats.
   demote header, copy cell from row above, edit cell in popup,
   CSV/TSV import/export, dialect convert.
 - CJK and emoji width-aware via |strdisplaywidth()|.
-- Multi-line and column-spanning cells in `rst-grid`.
+- Multi-line, column-spanning and row-spanning cells in `rst-grid`;
+  column-span underlines and `=` header separators in `rst-simple`.
 - No keymap clobbering: opt-in autocomplete fallback so plugins like
   nvim-cmp / blink.cmp / Copilot keep working.
 - Pure transforms: |tablature.parse()| / |tablature.align()| are pure
@@ -137,7 +138,9 @@ Registered globally at vim startup. No `setup()` required.
     Re-align the table containing the cursor.
 
 `:TablatureSort[!]`                                           *:TablatureSort*
-    Sort rows by the cursor's column (ascending). `!` for descending.
+    Sort the cursor's block of rows by the cursor's column
+    (ascending). `!` for descending. See |tablature.sort()| for what
+    counts as a block.
 
 `:TablatureConvert {dialect}`                              *:TablatureConvert*
     Convert the table at cursor to another dialect.
@@ -237,12 +240,12 @@ Pass `opts.dialect` to any function to force a specific format. `any`
     jira          ||header||row||      header rows use double |, data rows
                   | a | b |             use single |
 
-    rst-grid      +---+---+             multi-line + column-spanning cells
-                  | a | b |             supported
+    rst-grid      +---+---+             multi-line, column-spanning and
+                  | a | b |             row-spanning cells supported
                   +---+---+
 
-    rst-simple    =====  =====          space-aligned cells, ===/---
-                   a      b              separators
+    rst-simple    =====  =====          space-aligned cells; === separators,
+                   a      b             --- column-span underlines
                   =====  =====
 
     any           autodetect (default)
@@ -264,6 +267,24 @@ both places stays byte-stable:
     |---+---|       horizontal rule
     | - | - |       two cells holding a dash
 <
+                                                      *tablature-md-alignment*
+The `markdown` dialect follows GitHub Flavored Markdown:
+
+- A table has exactly one delimiter row and it sits immediately after the
+  header, so an all-dash row further down stays a data row.
+- Colons are written back as they were read. A column whose delimiter cell
+  carries no colon keeps plain dashes.
+- `\|` is a literal pipe inside a cell, not a cell boundary:
+>
+    | a | b |
+    |:--|---|        b keeps its default alignment
+    | x \| y | z |   one cell holding `x | y`
+<
+                                                     *tablature-any-alignment*
+`any` stands in for all of them, so it reads and writes org rules and
+markers, markdown delimiter colons, and asciidoc `|===` block delimiters.
+It is the dialect in force when `:TablatureRealign` runs in a buffer that
+`setup()` did not attach a dialect to.
 
 ==============================================================================
 9. API                                                         *tablature-api*
@@ -296,8 +317,9 @@ both places stays byte-stable:
 9.2 Buffer operations                                   *tablature-api-buffer*
 
 All operations take `(bufnr?, line?, opts?)` and operate on the table
-containing `line` (default: cursor line). Each returns `true` on
-success, `false` if the cursor isn't in a table.
+containing `line` (default: cursor line). `bufnr` may be `0` for the
+current buffer. Each returns `true` on success, `false` if the cursor
+isn't in a table.
 
 `tablature.realign()`                                    *tablature.realign()*
 `tablature.tab()`                                            *tablature.tab()*
@@ -307,8 +329,20 @@ success, `false` if the cursor isn't in a table.
 `tablature.insert_row_above()`                  *tablature.insert_row_above()*
 `tablature.insert_row_below()`                  *tablature.insert_row_below()*
 `tablature.delete_row()`                              *tablature.delete_row()*
+    Remove the row at `line`. In rst-grid and rst-simple a separator is
+    a border drawn between rows rather than a row of its own, so a
+    delete that would leave two borders touching collapses them into
+    one; a doubled `+---+---+` reads back as an extra empty row.
+    Deleting the last data row removes the table.
+
 `tablature.move_row_up()`                            *tablature.move_row_up()*
 `tablature.move_row_down()`                        *tablature.move_row_down()*
+    Swap the row with the line next to it, whatever that line is, the
+    way `org-table-move-row` does: in an org table a row and a rule
+    trade places and neither jumps over the other. Dialects that pin
+    their rules and borders (markdown, jira, asciidoc, rst-grid,
+    rst-simple) refuse a move that would cross one, as does a move off
+    the end of the table.
 
 `tablature.insert_column_left()`              *tablature.insert_column_left()*
 `tablature.insert_column_right()`            *tablature.insert_column_right()*
@@ -317,16 +351,34 @@ success, `false` if the cursor isn't in a table.
 `tablature.move_column_right()`                *tablature.move_column_right()*
 
 `tablature.sort()`                                          *tablature.sort()*
-    `opts.col` — column index (default: cursor column)
-    `opts.dir = "asc"|"desc"` (default: asc)
-    `opts.mode = "auto"|"numeric"|"alpha"` (default: auto)
+    Order the run of data rows containing `line` — the rows between
+    the nearest rules above and below it, as `org-table-sort-lines`
+    does. Other blocks, the header block included, keep their order.
+    Returns `false` when `line` is a rule or a block delimiter.
+        `opts.col` — column index (default: cursor column)
+        `opts.dir = "asc"|"desc"` (default: asc)
+        `opts.mode = "auto"|"numeric"|"alpha"` (default: auto)
 
 `tablature.promote_to_header()`                *tablature.promote_to_header()*
 `tablature.demote_from_header()`              *tablature.demote_from_header()*
 `tablature.copy_cell_down()`                      *tablature.copy_cell_down()*
 `tablature.edit_cell()`                                *tablature.edit_cell()*
 `tablature.convert()`                                    *tablature.convert()*
+    Re-state the table in `target_dialect`, header included: an org or
+    markdown rule row, a `+===+===+` border for rst-grid, top / header
+    / bottom borders for rst-simple, a doubled-pipe header row for
+    jira, and `|===` delimiters with no rule row for asciidoc. A rule
+    between two body rows survives only into org and rst-grid, the
+    dialects that can spell one. Column spans cross into rst-grid and
+    rst-simple and row spans into rst-grid; every other target
+    flattens them.
+
 `tablature.import_csv()`                              *tablature.import_csv()*
+    Insert `path` as a table at `line`. `opts.dialect` names the
+    target; `opts.delim` overrides the delimiter guessed from the file
+    extension. A field holding newlines is joined with `; ` for every
+    target but rst-grid, which keeps its own lines.
+
 `tablature.export_csv()`                              *tablature.export_csv()*
 
 ------------------------------------------------------------------------------

@@ -128,5 +128,162 @@ do
   vim.api.nvim_buf_delete(buf, { force = true })
 end
 
+-- ---------------------------------------------------------------------------
+-- a data row indented differently from the border re-anchors to its own
+-- left edge instead of producing a zero-width column
+--
+-- `align` is run under an instruction budget: a zero column span used to
+-- spin forever, and a regression must fail rather than hang the suite.
+
+local function within_budget(budget, fn)
+  local co = coroutine.create(fn)
+  -- LuaJIT never calls a count hook from a compiled trace, so a hot loop
+  -- would run past the budget unnoticed.
+  if jit then
+    jit.off()
+    jit.flush()
+  end
+  debug.sethook(co, function()
+    error("instruction budget of " .. budget .. " exceeded", 2)
+  end, "", budget)
+  local ok, res = coroutine.resume(co)
+  debug.sethook(co)
+  if jit then
+    jit.on()
+  end
+  return ok, res
+end
+
+do
+  for _, lines in ipairs({
+    { "  +---+---+", "| a | b |", "  +---+---+" },
+    { "+---+---+", "  | a | b |", "+---+---+" },
+  }) do
+    local p = assert(t.parse(lines, 2, { dialect = "rst-grid" }))
+    local data
+    for _, r in ipairs(p.rows) do
+      if not r.sep then
+        data = r
+      end
+    end
+    assert(data, "data row parsed")
+    assert(
+      data.cells[1] == "a" and data.cells[2] == "b",
+      "content kept: " .. vim.inspect(data.cells)
+    )
+    for c, span in ipairs(data.col_spans) do
+      assert(span >= 1, "column " .. c .. " has a positive span: " .. span)
+    end
+    local ok, out = within_budget(1000000, function()
+      return t.align(p.rows, p.indent, { dialect = "rst-grid" })
+    end)
+    assert(ok, "align terminates: " .. tostring(out))
+    assert(#out == 3, "three lines out, got " .. #out)
+    assert(out[2]:find("a", 1, true) and out[2]:find("b", 1, true), "row rendered: " .. out[2])
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- row-spanning cells: both RST border forms survive a round trip
+
+do
+  -- docutils spec form: the spanning cell carries its own text past the
+  -- border, which ends in `|` instead of `+`.
+  local lines = {
+    "+------------+------------+",
+    "| body row 3 | Cells may  |",
+    "+------------+ span rows. |",
+    "| body row 4 |            |",
+    "+------------+------------+",
+  }
+  for i, l in ipairs(lines) do
+    assert(t.parse(lines, i, { dialect = "rst-grid" }), "line " .. i .. " is part of the table")
+  end
+  local p = assert(t.parse(lines, 2, { dialect = "rst-grid" }))
+  assert(
+    p.start_line == 1 and p.end_line == 5,
+    "whole table claimed: " .. p.start_line .. "-" .. p.end_line
+  )
+  local out = t.align(p.rows, p.indent, { dialect = "rst-grid" })
+  assert(#out == #lines, "line count preserved: " .. #out)
+  for i = 1, #lines do
+    assert(out[i] == lines[i], "line " .. i .. " unchanged: " .. out[i])
+  end
+end
+
+do
+  -- blank-segment form: the row-spanned column has spaces where its
+  -- border rule would be.
+  local lines = {
+    "+------+------+",
+    "| c    | d    |",
+    "+      +------+",
+    "|      | e    |",
+    "+------+------+",
+  }
+  local p = assert(t.parse(lines, 2, { dialect = "rst-grid" }))
+  assert(p.end_line == 5, "whole table claimed, got end " .. p.end_line)
+  local out = t.align(p.rows, p.indent, { dialect = "rst-grid" })
+  assert(#out == 5, "line count preserved: " .. #out)
+  assert(out[3] == "+   +---+", "blank border segment kept: " .. out[3])
+  local p2 = assert(t.parse(out, 2, { dialect = "rst-grid" }))
+  local out2 = t.align(p2.rows, p2.indent, { dialect = "rst-grid" })
+  assert(table.concat(out, "\n") == table.concat(out2, "\n"), "render is a fixpoint")
+end
+
+-- ---------------------------------------------------------------------------
+-- cells past the canonical column grid widen the table instead of vanishing
+
+do
+  local lines = { "+---+---+", "| a | b | c |", "+---+---+" }
+  local p = assert(t.parse(lines, 2, { dialect = "rst-grid" }))
+  assert(p.col_count == 3, "widened to 3 columns, got " .. p.col_count)
+  local out = t.align(p.rows, p.indent, { dialect = "rst-grid" })
+  assert(out[2] == "| a | b | c |", "third cell kept: " .. out[2])
+  assert(out[1] == "+---+---+---+", "border widened: " .. out[1])
+end
+
+do
+  -- a border narrower than its content spills past the last `+`; the
+  -- spill is still a cell, not something to drop
+  local lines = { "+----+---+", "| 日本 | b |", "+----+---+" }
+  local p = assert(t.parse(lines, 2, { dialect = "rst-grid" }))
+  local joined = table.concat(p.rows[2].cells, "\1")
+  assert(joined:find("日本", 1, true), "wide cell kept: " .. joined)
+  assert(joined:find("b", 1, true), "spilled cell kept: " .. joined)
+end
+
+do
+  -- the converse: a row missing its trailing `|` must not grow a phantom column
+  local lines = { "+---+---+", "| a | b", "+---+---+" }
+  local p = assert(t.parse(lines, 2, { dialect = "rst-grid" }))
+  assert(p.col_count == 2, "still 2 columns, got " .. p.col_count)
+  local out = t.align(p.rows, p.indent, { dialect = "rst-grid" })
+  assert(out[2] == "| a | b |", "row completed: " .. out[2])
+end
+
+-- ---------------------------------------------------------------------------
+-- physical line span per row: a grid row can occupy several buffer lines
+
+do
+  local lines = {
+    "+---+----+",
+    "| a | bb |",
+    "|   | cc |",
+    "+---+----+",
+    "| d | ee |",
+    "+---+----+",
+  }
+  local p = assert(t.parse(lines, 2, { dialect = "rst-grid" }))
+  local want = { { 1, 1 }, { 2, 3 }, { 4, 4 }, { 5, 5 }, { 6, 6 } }
+  assert(#p.rows == #want, "5 rows, got " .. #p.rows)
+  for i, r in ipairs(p.rows) do
+    assert(
+      r.first_line == want[i][1] and r.last_line == want[i][2],
+      "row " .. i .. " spans " .. tostring(r.first_line) .. "-" .. tostring(r.last_line)
+    )
+  end
+end
+
 io.write("tablature grid ok\n")
 os.exit(0)

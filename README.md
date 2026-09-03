@@ -22,7 +22,8 @@ RST grid, and RST simple formats.
   import/export, dialect convert
 - **CJK and emoji width-aware** — Japanese, Korean, Chinese, fullwidth
   ASCII align correctly
-- **Multi-line and column-spanning cells** in `rst-grid`
+- **Multi-line, column-spanning and row-spanning cells** in `rst-grid`;
+  column-span underlines and `=` header separators in `rst-simple`
 - **No keymap clobbering** — opt-in autocomplete fallback so plugins
   like nvim-cmp / blink.cmp / Copilot keep working
 - **Pure transforms** — `parse()` / `align()` are pure functions over
@@ -110,7 +111,7 @@ Registered globally at vim startup. No `setup()` required.
 | command                       | action                                       |
 |-------------------------------|----------------------------------------------|
 | `:TablatureRealign`           | re-align the table at the cursor             |
-| `:TablatureSort`              | sort rows by the cursor's column (ascending) |
+| `:TablatureSort`              | sort the cursor's block of rows (ascending)  |
 | `:TablatureSort!`             | sort descending (the `!` is a bang modifier) |
 | `:TablatureConvert <dialect>` | convert the table to another dialect         |
 | `:TablaturePromoteHeader`     | mark the current row as a header             |
@@ -191,10 +192,10 @@ asciidoc      |===                block delimiter; cells use single |
               |===
 jira          ||header||row||     header rows use double |, data rows use single |
               | a | b |
-rst-grid      +---+---+           multi-line + column-spanning cells supported
+rst-grid      +---+---+           multi-line, column-spanning and row-spanning cells
               | a | b |
               +---+---+
-rst-simple    =====  =====        space-aligned cells, ===/--- separators
+rst-simple    =====  =====        space-aligned cells; === separators, --- column-span underlines
                a      b
               =====  =====
 any           autodetect (default)
@@ -214,6 +215,27 @@ both places stays byte-stable:
 - A row is a horizontal rule when the character right after its leading `|`
   is `-`, so `|---+---|` is a rule but `| - |` is a cell holding a dash.
   Rules are emitted with `+` at the column crossings.
+
+### markdown separator row
+
+The `markdown` dialect follows GitHub Flavored Markdown:
+
+- A table has exactly one delimiter row and it sits immediately after the
+  header, so an all-dash row further down stays a data row.
+- Colons are written back as they were read. A column whose delimiter cell
+  carries no colon keeps plain dashes.
+- `\|` is a literal pipe inside a cell, not a cell boundary:
+
+```
+| a | b |
+|:--|---|        b keeps its default alignment
+| x \| y | z |   one cell holding `x | y`
+```
+
+`any` stands in for all of them, so it reads and writes org rules and
+markers, markdown delimiter colons, and asciidoc `|===` block delimiters.
+It is the dialect in force when `:TablatureRealign` runs in a buffer that
+`setup()` did not attach a dialect to.
 
 ## API
 
@@ -262,7 +284,32 @@ tablature.attach(bufnr?, {
 ```
 
 Every buffer-aware function returns `true` on success, `false` if the
-cursor isn't in a table.
+cursor isn't in a table. `bufnr` may be `0` for the current buffer.
+
+A few of these follow Emacs `org-table-*` closely enough to be worth
+spelling out:
+
+- `move_row_up` / `move_row_down` swap the row with the line next to it
+  whatever that line is, so in an org table a row and a rule trade places
+  and neither jumps over the other. The other dialects pin their rules and
+  borders, so a move that would cross one is refused. At the edge of a
+  table the move is refused too.
+- `delete_row` removes one row. In `rst-grid` and `rst-simple` a separator
+  is a border drawn between rows rather than a row of its own, so a delete
+  that would leave two borders touching collapses them into one — a doubled
+  `+---+---+` reads back as an extra empty row. Deleting the last data row
+  removes the table.
+- `sort` orders only the run of data rows the cursor is in — the rows
+  between the nearest rules above and below it. Other blocks, the header
+  block included, keep their order. `opts.col` overrides the cursor's
+  column.
+- `convert` re-states the header in the target's own idiom: an org or
+  markdown rule, a `+===+===+` border for `rst-grid`, top / header /
+  bottom borders for `rst-simple`, `||header||` for `jira`, and `|===`
+  delimiters with no rule row for `asciidoc`. A rule between two body rows
+  survives only into `org` and `rst-grid`, the dialects that can spell one.
+  Column spans cross into `rst-grid` and `rst-simple` and row spans into
+  `rst-grid`; every other target flattens them.
 
 ## Integration with autocomplete
 

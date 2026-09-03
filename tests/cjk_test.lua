@@ -23,6 +23,12 @@ assert(U.display_width("한") == 2, "Hangul precomposed syllable width 2")
 -- Fullwidth ASCII forms (rare but exist).
 assert(U.display_width("Ａ") == 2, "fullwidth A width 2")
 
+-- Control characters are not one column each: a TAB advances to the next
+-- tab stop and the rest render as a two-column `^X`.
+assert(U.display_width("a\tb") == 9, "tab advances to the next tab stop")
+assert(U.display_width("\t") == 8, "leading tab spans a full tab stop")
+assert(U.display_width("a\7b") == 4, "bell renders as ^G")
+
 -- ---------------------------------------------------------------------------
 -- table alignment with CJK content
 
@@ -78,6 +84,124 @@ do
       "md row widths match — got " .. vim.fn.strdisplaywidth(l) .. ": " .. l
     )
   end
+end
+
+-- ---------------------------------------------------------------------------
+-- rst-grid / rst-simple with wide, emoji and combining-mark content
+--
+-- Both dialects slice data lines by display column. Slicing by byte offset
+-- instead cuts a character in half, so every rendered line is checked for
+-- valid UTF-8 as well as for width and round-trip stability.
+
+local function valid_utf8(s)
+  local i = 1
+  while i <= #s do
+    local b = s:byte(i)
+    local n
+    if b < 0x80 then
+      n = 1
+    elseif b >= 0xC2 and b <= 0xDF then
+      n = 2
+    elseif b >= 0xE0 and b <= 0xEF then
+      n = 3
+    elseif b >= 0xF0 and b <= 0xF4 then
+      n = 4
+    else
+      return false
+    end
+    for k = 1, n - 1 do
+      local c = s:byte(i + k)
+      if not c or c < 0x80 or c > 0xBF then
+        return false
+      end
+    end
+    i = i + n
+  end
+  return true
+end
+
+local function round_trip(tag, lines, dialect, a, b)
+  local p = assert(t.parse(lines, 2, { dialect = dialect }), tag .. ": parses")
+  local data = {}
+  for _, r in ipairs(p.rows) do
+    if not r.sep then
+      data[#data + 1] = r
+    end
+  end
+  assert(data[1].cells[1] == a, tag .. ": cell 1 intact, got " .. vim.inspect(data[1].cells[1]))
+  assert(data[1].cells[2] == b, tag .. ": cell 2 intact, got " .. vim.inspect(data[1].cells[2]))
+
+  local out = t.align(p.rows, p.indent, { dialect = p.dialect })
+  local width = vim.fn.strdisplaywidth(out[1])
+  for _, l in ipairs(out) do
+    assert(valid_utf8(l), tag .. ": valid UTF-8, got " .. vim.inspect(l))
+    assert(
+      vim.fn.strdisplaywidth(l) == width,
+      tag
+        .. ": rows line up — want "
+        .. width
+        .. " got "
+        .. vim.fn.strdisplaywidth(l)
+        .. " in "
+        .. l
+    )
+  end
+
+  local p2 = assert(t.parse(out, 2, { dialect = dialect }), tag .. ": re-parses")
+  local out2 = t.align(p2.rows, p2.indent, { dialect = p2.dialect })
+  assert(
+    table.concat(out, "\n") == table.concat(out2, "\n"),
+    tag
+      .. ": second render equals the first\n"
+      .. table.concat(out, "\n")
+      .. "\n--\n"
+      .. table.concat(out2, "\n")
+  )
+end
+
+do
+  round_trip("grid CJK", {
+    "+------+---+",
+    "| 日本 | b |",
+    "+------+---+",
+    "| cc   | d |",
+    "+------+---+",
+  }, "rst-grid", "日本", "b")
+
+  round_trip("grid emoji", {
+    "+----+---+",
+    "| 👍 | c |",
+    "+----+---+",
+  }, "rst-grid", "👍", "c")
+
+  round_trip("grid combining marks", {
+    "+-----+---+",
+    "| e\u{0301}xy | c |",
+    "+-----+---+",
+  }, "rst-grid", "e\u{0301}xy", "c")
+end
+
+do
+  round_trip("simple CJK", {
+    "====  ===",
+    "日本  b",
+    "cc    d",
+    "====  ===",
+  }, "rst-simple", "日本", "b")
+
+  round_trip("simple emoji", {
+    "===  ===",
+    "👍   c",
+    "dd   e",
+    "===  ===",
+  }, "rst-simple", "👍", "c")
+
+  round_trip("simple combining marks", {
+    "===  ===",
+    "e\u{0301}xy  c",
+    "dd   e",
+    "===  ===",
+  }, "rst-simple", "e\u{0301}xy", "c")
 end
 
 io.write("tablature cjk ok\n")

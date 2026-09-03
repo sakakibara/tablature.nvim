@@ -479,6 +479,19 @@ check("an unspaced negative number is a rule", {
   "| 22 |",
 })
 
+-- ---------------------------------------------------------------------------
+-- a TAB inside a cell is measured to the next tab stop, not as one column
+
+check("tab inside a cell", {
+  "| a\tb | x |",
+  "|---+---|",
+  "| yy | z |",
+}, {
+  "| a\tb | x |",
+  "|-----------+---|",
+  "| yy        | z |",
+})
+
 do
   local lines = { "| a | b |", "| --- | --- |", "| 1 | 22 |" }
   local org = assert(t.parse(lines, 1, { dialect = "org" }))

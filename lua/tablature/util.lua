@@ -4,18 +4,20 @@ function M.trim(s)
   return (s and s:match("^%s*(.-)%s*$")) or ""
 end
 
--- ASCII fast-path: pure-ASCII strings have display width == byte length,
--- skipping a host call into Vim's wcwidth tables. Big speedup on
--- code-heavy tables where most cells are plain ASCII.
-local function is_ascii(s)
-  return s:find("[^\1-\127]") == nil
+-- ASCII fast-path: printable-ASCII strings have display width == byte
+-- length, skipping a host call into Vim's wcwidth tables. Big speedup on
+-- code-heavy tables where most cells are plain ASCII. Controls are outside
+-- the range because a TAB advances to the next tab stop and the rest
+-- render as a two-column `^X`.
+local function is_printable_ascii(s)
+  return s:find("[^\32-\126]") == nil
 end
 
 function M.display_width(s)
   if not s or s == "" then
     return 0
   end
-  if is_ascii(s) then
+  if is_printable_ascii(s) then
     return #s
   end
   if vim and vim.fn and vim.fn.strdisplaywidth then
@@ -56,6 +58,137 @@ function M.pad_aligned(s, w, align)
     return M.pad_center(s, w)
   end
   return M.pad_to(s, w)
+end
+
+-- Display-column addressing
+
+-- Every probe and slice on a line asks this first, so the scan is memoised
+-- on the line itself; Lua interns strings, so the key compare is a pointer
+-- compare.
+local line_key, line_ascii, line_starts, line_prefix
+local function is_ascii(s)
+  if s ~= line_key then
+    line_key = s
+    line_ascii = s:find("[^\1-\127]") == nil
+    line_starts, line_prefix = nil, nil
+  end
+  return line_ascii
+end
+
+local function char_starts(s)
+  local out, i = {}, 1
+  while i <= #s do
+    out[#out + 1] = i
+    local b = s:byte(i)
+    if b >= 0xF0 then
+      i = i + 4
+    elseif b >= 0xE0 then
+      i = i + 3
+    elseif b >= 0xC0 then
+      i = i + 2
+    else
+      i = i + 1
+    end
+  end
+  out[#out + 1] = #s + 1
+  return out
+end
+
+-- Char starts of the memoised line plus the display width of the prefix
+-- ending at each of them. Combining marks and ZWJ sequences make a
+-- per-character width sum wrong, so each prefix is measured whole.
+local function prefix_widths(s)
+  if not line_starts then
+    local starts = char_starts(s)
+    local prefix = {}
+    for k = 1, #starts do
+      prefix[k] = M.display_width(s:sub(1, starts[k] - 1))
+    end
+    line_starts, line_prefix = starts, prefix
+  end
+  return line_starts, line_prefix
+end
+
+-- Byte index at which display column `d` begins. A character straddling
+-- `d` reports the byte after it, so a character is never cut in half and
+-- never lands in two cells.
+function M.byte_at(s, d)
+  if d <= 1 then
+    return 1
+  end
+  if is_ascii(s) then
+    return math.min(d, #s + 1)
+  end
+  local starts, prefix = prefix_widths(s)
+  local lo, hi = 1, #starts
+  while lo < hi do
+    local mid = math.floor((lo + hi) / 2)
+    if prefix[mid] >= d - 1 then
+      hi = mid
+    else
+      lo = mid + 1
+    end
+  end
+  return starts[lo]
+end
+
+function M.display_at(s, i)
+  if is_ascii(s) then
+    return i
+  end
+  local starts, prefix = prefix_widths(s)
+  local lo, hi = 1, #starts
+  while lo < hi do
+    local mid = math.ceil((lo + hi) / 2)
+    if starts[mid] <= i then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  if starts[lo] == i then
+    return prefix[lo] + 1
+  end
+  return M.display_width(s:sub(1, i - 1)) + 1
+end
+
+function M.slice(s, a, b)
+  local x = M.byte_at(s, a)
+  local y = M.byte_at(s, b + 1) - 1
+  if x > y then
+    return ""
+  end
+  return s:sub(x, y)
+end
+
+function M.char_at(s, d)
+  local i = M.byte_at(s, d)
+  if i > #s or M.display_at(s, i) ~= d then
+    return ""
+  end
+  local b = s:byte(i)
+  local n = 1
+  if b >= 0xF0 then
+    n = 4
+  elseif b >= 0xE0 then
+    n = 3
+  elseif b >= 0xC0 then
+    n = 2
+  end
+  return s:sub(i, i + n - 1)
+end
+
+-- Total copy: a field a parser starts recording cannot be silently
+-- dropped by a structural operation.
+function M.deep_copy(v)
+  if type(v) ~= "table" then
+    return v
+  end
+  local out = {}
+  for k, val in pairs(v) do
+    out[k] = M.deep_copy(val)
+  end
+  return out
 end
 
 return M

@@ -27,6 +27,12 @@ local function is_asciidoc_block(s)
   return s and s:match("^%s*|===+%s*$") ~= nil
 end
 
+-- Org is excluded: `org-table-align` reads `|===` as a data row holding the
+-- cell `===`, and the org path matches Emacs byte for byte.
+local function is_block_dialect(dialect)
+  return dialect == "asciidoc" or dialect == "any"
+end
+
 local function is_jira_header(s)
   return s and s:match("^%s*||") ~= nil
 end
@@ -35,19 +41,36 @@ end
 -- pattern compilation per-call and keeps everything in tight numeric
 -- loops that LuaJIT compiles well.
 local PIPE = string.byte("|")
+local BACKSLASH = string.byte("\\")
 
-local function split_pipe_cells(body)
+-- GFM escapes a literal pipe as `\|`, so a `|` counts as a delimiter only
+-- when an even number of backslashes precedes it. Org has no such escape.
+local function escaped_at(s, i)
+  local n = 0
+  local j = i - 1
+  while j >= 1 and s:byte(j) == BACKSLASH do
+    n = n + 1
+    j = j - 1
+  end
+  return n % 2 == 1
+end
+
+local function split_pipe_cells(body, escapes)
   local cells = {}
   local n = #body
   local start = 1
   for i = 1, n do
-    if body:byte(i) == PIPE then
+    if body:byte(i) == PIPE and not (escapes and escaped_at(body, i)) then
       cells[#cells + 1] = U.trim(body:sub(start, i - 1))
       start = i + 1
     end
   end
   cells[#cells + 1] = U.trim(body:sub(start, n))
   return cells
+end
+
+local function has_pipe_escapes(dialect)
+  return dialect == "markdown" or dialect == "any"
 end
 
 local function split_jira_cells(body)
@@ -68,28 +91,35 @@ local function split_jira_cells(body)
   return cells
 end
 
-local function strip_outer_pipes(txt, double)
+local function strip_outer_pipes(txt, double, escapes)
   if double then
     return (txt:gsub("^%s*||", ""):gsub("||%s*$", ""))
   end
-  return (txt:gsub("^%s*|", ""):gsub("|%s*$", ""))
+  local s = (txt:gsub("^%s*|", ""))
+  if escapes then
+    local head = s:match("^(.-)|%s*$")
+    if head and escaped_at(s, #head + 1) then
+      return s
+    end
+  end
+  return (s:gsub("|%s*$", ""))
 end
 
 -- Org decides positionally, the way `org-table-to-lisp` does: a row is a
--- rule iff the character right after the leading `|` is `-`. So `| - |` is
--- a data cell there, while markdown's delimiter row is defined by its
--- content and `| --- |` is a rule.
-local function is_separator_row(txt, cells, dialect)
-  if dialect == "jira" or dialect == "asciidoc" then
-    return false
-  end
-  if dialect == "org" then
-    return txt:match("^%s*|%-") ~= nil
-  end
+-- rule iff the character right after the leading `|` is `-`, so `| - |` is
+-- a data cell there.
+local function is_org_rule(txt)
+  return txt:match("^%s*|%-") ~= nil
+end
+
+-- GFM has exactly one delimiter row and it follows the header, so the
+-- content test only applies at that one position; anywhere else `| - | - |`
+-- is data.
+local function is_md_delimiter(cells)
   local has_dash = false
   for _, c in ipairs(cells) do
     if c ~= "" then
-      if c:match("^:?%-+:?$") or c:match("^[%-+]+$") then
+      if c:match("^:?%-+:?$") then
         has_dash = true
       else
         return false
@@ -97,6 +127,19 @@ local function is_separator_row(txt, cells, dialect)
     end
   end
   return has_dash
+end
+
+local function is_separator_row(txt, cells, dialect, delim_pos)
+  if dialect == "jira" or dialect == "asciidoc" then
+    return false
+  end
+  if dialect == "org" then
+    return is_org_rule(txt)
+  end
+  if dialect == "any" and is_org_rule(txt) then
+    return true
+  end
+  return delim_pos and is_md_delimiter(cells)
 end
 
 local function alignment_from_org_marker_row(rows)
@@ -195,7 +238,7 @@ local function md_align_from_cell(cell)
   elseif left then
     return "l"
   end
-  return "l"
+  return nil
 end
 
 local function alignment_from_markdown_sep(rows)
@@ -217,15 +260,21 @@ local function alignment_from_markdown_sep(rows)
   return nil
 end
 
+-- Returns the per-column alignment plus whether it came from a markdown
+-- delimiter row, which is what decides how the separator is re-emitted.
 local function detect_alignment(rows, dialect, col_count)
   if dialect == "markdown" then
-    return alignment_from_markdown_sep(rows)
+    return alignment_from_markdown_sep(rows), true
   elseif dialect == "any" then
-    return alignment_from_org_marker_row(rows) or alignment_from_markdown_sep(rows)
+    local markers = alignment_from_org_marker_row(rows)
+    if markers then
+      return markers, false
+    end
+    return alignment_from_markdown_sep(rows), true
   elseif dialect == "org" then
-    return alignment_from_org_columns(rows, col_count)
+    return alignment_from_org_columns(rows, col_count), false
   end
-  return alignment_from_org_marker_row(rows)
+  return alignment_from_org_marker_row(rows), false
 end
 
 function M.is_table_line(s)
@@ -251,12 +300,16 @@ function M.parse(buf_lines, line, opts)
   end
 
   local indent = buf_lines[s]:match("^(%s*)|") or ""
+  local escapes = has_pipe_escapes(dialect)
+  local blocks = is_block_dialect(dialect)
   local rows = {}
+  local pos = 0
   for i = s, e do
     local txt = buf_lines[i]
-    if dialect == "asciidoc" and is_asciidoc_block(txt) then
+    if blocks and is_asciidoc_block(txt) then
       rows[#rows + 1] = { cells = {}, sep = true, raw = txt, block = true }
     elseif dialect == "jira" and is_jira_header(txt) then
+      pos = pos + 1
       local body = strip_outer_pipes(txt, true)
       rows[#rows + 1] = {
         cells = split_jira_cells(body),
@@ -265,11 +318,12 @@ function M.parse(buf_lines, line, opts)
         header = true,
       }
     else
-      local body = strip_outer_pipes(txt, false)
-      local cells = split_pipe_cells(body)
+      pos = pos + 1
+      local body = strip_outer_pipes(txt, false, escapes)
+      local cells = split_pipe_cells(body, escapes)
       rows[#rows + 1] = {
         cells = cells,
-        sep = is_separator_row(txt, cells, dialect),
+        sep = is_separator_row(txt, cells, dialect, pos == 2),
         raw = txt,
       }
     end
@@ -317,19 +371,30 @@ end
 local function emit_md_separator(widths, alignment, col_count)
   local parts = {}
   for c = 1, col_count do
-    local a = alignment and alignment[c] or "l"
+    local a = alignment and alignment[c]
     local w = widths[c] + 2
     if a == "c" then
       parts[c] = ":" .. string.rep("-", math.max(1, w - 2)) .. ":"
     elseif a == "r" then
       parts[c] = string.rep("-", math.max(1, w - 1)) .. ":"
-    elseif a == "l" and alignment then
+    elseif a == "l" then
       parts[c] = ":" .. string.rep("-", math.max(1, w - 1))
     else
       parts[c] = string.rep("-", w)
     end
   end
   return parts
+end
+
+-- Only the first rule carries markdown's colons; a later one is an org rule
+-- and would not parse back as a delimiter if it were written with them.
+local function first_sep_index(rows)
+  for i, r in ipairs(rows) do
+    if r.sep and not r.block then
+      return i
+    end
+  end
+  return nil
 end
 
 local function emit_data_row(cells, widths, alignment, col_count)
@@ -374,7 +439,8 @@ function M.align(rows, indent, opts)
       end
     end
   end
-  local alignment = detect_alignment(rows, dialect, col_count)
+  local alignment, md_sep = detect_alignment(rows, dialect, col_count)
+  local delim_row = md_sep and first_sep_index(rows) or nil
 
   local out = {}
   for ri, r in ipairs(rows) do
@@ -384,7 +450,7 @@ function M.align(rows, indent, opts)
     end
     if r.sep then
       local parts
-      if dialect == "markdown" then
+      if ri == delim_row then
         parts = emit_md_separator(widths, alignment, col_count)
       else
         parts = {}

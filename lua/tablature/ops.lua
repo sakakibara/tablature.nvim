@@ -1,30 +1,15 @@
 -- Pure transforms over a parsed table's `rows`. Each function mutates a
--- shallow clone or the input list in place and returns it; the public
+-- deep clone or the input list in place and returns it; the public
 -- buffer-aware versions in init.lua call parse → op → align → set_lines.
 
-local M = {}
+local U = require("tablature.util")
 
-local function clone_row(r)
-  local cells = {}
-  for i, c in ipairs(r.cells) do
-    cells[i] = c
-  end
-  return {
-    cells = cells,
-    sep = r.sep,
-    raw = r.raw,
-    block = r.block,
-    header = r.header,
-    header_sep = r.header_sep,
-    top = r.top,
-    bottom = r.bottom,
-  }
-end
+local M = {}
 
 local function clone_rows(rows)
   local out = {}
   for i, r in ipairs(rows) do
-    out[i] = clone_row(r)
+    out[i] = U.deep_copy(r)
   end
   return out
 end
@@ -58,6 +43,34 @@ local function next_data_index(rows, from, dir)
   return nil
 end
 
+-- Grid and simple draw a separator as a border between rows rather than as
+-- a row in its own right.
+local function borders_between_rows(dialect)
+  return dialect == "rst-grid" or dialect == "rst-simple"
+end
+
+-- Org treats a horizontal rule as an ordinary line, so `org-table-move-row`
+-- swaps with whatever sits next to it. Every other dialect pins its rules
+-- and borders to fixed places: markdown's delimiter must follow the header,
+-- an asciidoc `|===` bounds the table, and grid / simple borders are drawn
+-- between rows rather than being rows, so those are stepped over instead.
+local function move_target(rows, idx, dir, dialect)
+  local cur, nxt = rows[idx], rows[idx + dir]
+  if not cur or cur.block then
+    return nil
+  end
+  if borders_between_rows(dialect) then
+    return next_data_index(rows, idx, dir)
+  end
+  if not nxt or nxt.block then
+    return nil
+  end
+  if dialect and dialect ~= "org" and dialect ~= "any" and (cur.sep or nxt.sep) then
+    return nil
+  end
+  return idx + dir
+end
+
 function M.insert_row_below(rows, idx)
   local out = clone_rows(rows)
   table.insert(out, idx + 1, empty_data_row(col_count(rows)))
@@ -70,17 +83,62 @@ function M.insert_row_above(rows, idx)
   return out
 end
 
-function M.delete_row(rows, idx)
+-- A border that rules every column, as opposed to one carrying a span's
+-- open or text segments.
+local function is_full_rule(r)
+  if r.seg_kind then
+    for _, k in ipairs(r.seg_kind) do
+      if k ~= "rule" then
+        return false
+      end
+    end
+  end
+  return true
+end
+
+-- Removing a row can leave two borders touching. Pandoc reads a doubled
+-- border as an extra empty row, and reads a table that is nothing but a
+-- border as a paragraph.
+local function collapse_borders(rows, at)
+  local a, b = rows[at - 1], rows[at]
+  if not a or not b or not a.sep or not b.sep then
+    return
+  end
+  -- A simple table's `-` rule groups the columns of the row above it, so
+  -- it goes with that row rather than standing between two rows.
+  if a.sep_char == "-" or b.sep_char == "-" then
+    return
+  end
+  local keep = is_full_rule(a) and a or (is_full_rule(b) and b or a)
+  keep.header_sep = a.header_sep or b.header_sep or nil
+  keep.top = a.top or b.top or nil
+  keep.bottom = a.bottom or b.bottom or nil
+  rows[at - 1] = keep
+  table.remove(rows, at)
+  for _, r in ipairs(rows) do
+    if not r.sep then
+      return
+    end
+  end
+  for i = #rows, 1, -1 do
+    rows[i] = nil
+  end
+end
+
+function M.delete_row(rows, idx, dialect)
   if rows[idx] and (rows[idx].sep or rows[idx].block) then
     return rows
   end
   local out = clone_rows(rows)
   table.remove(out, idx)
+  if borders_between_rows(dialect) then
+    collapse_borders(out, idx)
+  end
   return out
 end
 
-function M.move_row_up(rows, idx)
-  local prev = next_data_index(rows, idx, -1)
+function M.move_row_up(rows, idx, dialect)
+  local prev = move_target(rows, idx, -1, dialect)
   if not prev then
     return nil
   end
@@ -89,8 +147,8 @@ function M.move_row_up(rows, idx)
   return out
 end
 
-function M.move_row_down(rows, idx)
-  local nxt = next_data_index(rows, idx, 1)
+function M.move_row_down(rows, idx, dialect)
+  local nxt = move_target(rows, idx, 1, dialect)
   if not nxt then
     return nil
   end
@@ -172,6 +230,14 @@ local function compare_numeric(a, b, dir)
   local sb = ((b or ""):gsub(",", ""))
   local na = tonumber(sa)
   local nb = tonumber(sb)
+  -- A NaN compares false both ways, which breaks `table.sort`'s ordering
+  -- contract and can make it walk off the slice.
+  if na ~= na then
+    na = nil
+  end
+  if nb ~= nb then
+    nb = nil
+  end
   if not na and not nb then
     return false
   end
@@ -201,42 +267,43 @@ local function detect_numeric_column(data, col)
   return n_total > 0 and (n_numeric / n_total) >= 0.5
 end
 
--- Sort data rows in [from..to] by `col`. Header rows and separator rows
--- are kept in place; only contiguous runs of data rows between them are
--- sorted. dir = "asc" | "desc". mode = "auto" | "numeric" | "alpha".
-function M.sort(rows, col, dir, mode)
+-- Sort by `col` the one contiguous run of data rows that contains row
+-- `idx`, the way `org-table-sort-lines` narrows to the region between the
+-- nearest horizontal rules. Rows outside that run keep their positions.
+-- Returns nil when `idx` is not a data row. dir = "asc" | "desc".
+-- mode = "auto" | "numeric" | "alpha".
+function M.sort(rows, col, dir, mode, idx)
   dir = dir or "asc"
   mode = mode or "auto"
+  idx = idx or 1
+  if not rows[idx] or rows[idx].sep or rows[idx].block then
+    return nil
+  end
+  local from, to = idx, idx
+  while rows[from - 1] and not rows[from - 1].sep and not rows[from - 1].block do
+    from = from - 1
+  end
+  while rows[to + 1] and not rows[to + 1].sep and not rows[to + 1].block do
+    to = to + 1
+  end
   local out = clone_rows(rows)
-  local i = 1
-  while i <= #out do
-    if out[i].sep or out[i].block then
-      i = i + 1
-    else
-      local j = i
-      while out[j + 1] and not out[j + 1].sep and not out[j + 1].block do
-        j = j + 1
-      end
-      if j > i then
-        local slice = {}
-        for k = i, j do
-          slice[#slice + 1] = out[k]
-        end
-        local use_numeric = (mode == "numeric")
-          or (mode == "auto" and detect_numeric_column(slice, col))
-        table.sort(slice, function(a, b)
-          local ca, cb = a.cells[col] or "", b.cells[col] or ""
-          if use_numeric then
-            return compare_numeric(ca, cb, dir)
-          end
-          return compare_alpha(ca, cb, dir)
-        end)
-        for k = 1, #slice do
-          out[i + k - 1] = slice[k]
-        end
-      end
-      i = j + 1
+  if to == from then
+    return out
+  end
+  local slice = {}
+  for k = from, to do
+    slice[#slice + 1] = out[k]
+  end
+  local use_numeric = (mode == "numeric") or (mode == "auto" and detect_numeric_column(slice, col))
+  table.sort(slice, function(a, b)
+    local ca, cb = a.cells[col] or "", b.cells[col] or ""
+    if use_numeric then
+      return compare_numeric(ca, cb, dir)
     end
+    return compare_alpha(ca, cb, dir)
+  end)
+  for k = 1, #slice do
+    out[from + k - 1] = slice[k]
   end
   return out
 end

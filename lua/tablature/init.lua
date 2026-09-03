@@ -11,10 +11,11 @@
 --   jira        — `||header||` rows, `|cell|` for data, no separator row.
 --   rst-grid    — Pandoc/RST grid tables: `+---+---+` borders alternating
 --                 with `| cell | cell |` data rows. `+===+===+` marks the
---                 header. Single-line cells only.
+--                 header. A cell may span lines, columns or rows.
 --   rst-simple  — Pandoc/RST simple tables: space-aligned cells inside
 --                 `=====  =====` separators at the top, optionally below
---                 the header (`-----  -----`), and at the bottom.
+--                 the header, and at the bottom. A `-----  -----` rule
+--                 groups the columns a cell above it spans.
 --   any         — autodetect (pipe / grid / simple); falls back to org.
 --
 -- See README.md / :h tablature for the public API and setup recipe.
@@ -102,6 +103,21 @@ end
 local READ_FULL_THRESHOLD = 8192
 local READ_WINDOW = 4096
 
+-- Zero is Neovim's own shorthand for the current buffer, but it is truthy
+-- in Lua, so it has to be resolved rather than defaulted around.
+local function resolve_buf(bufnr)
+  if not bufnr or bufnr == 0 then
+    return vim.api.nvim_get_current_buf()
+  end
+  return bufnr
+end
+
+local function set_cursor(bufnr, lnum, col)
+  local total = vim.api.nvim_buf_line_count(bufnr)
+  lnum = math.max(1, math.min(lnum, total))
+  vim.api.nvim_win_set_cursor(0, { lnum, math.max(0, col) })
+end
+
 local function read_slice(bufnr, lnum)
   local total = vim.api.nvim_buf_line_count(bufnr)
   if total <= READ_FULL_THRESHOLD then
@@ -127,6 +143,12 @@ local function parse_buffer(bufnr, lnum, opts)
   if from > 1 then
     t.start_line = t.start_line + from - 1
     t.end_line = t.end_line + from - 1
+    for _, r in ipairs(t.rows) do
+      if r.first_line then
+        r.first_line = r.first_line + from - 1
+        r.last_line = r.last_line + from - 1
+      end
+    end
   end
   local total = vim.api.nvim_buf_line_count(bufnr)
   local touches_top = (from > 1) and (t.start_line <= from)
@@ -142,10 +164,11 @@ end
 -- and (for rst-simple) walks up at most 50 cheap line reads — never the
 -- full buffer. Designed to be cheap enough to call from a per-keypress
 -- region-aware keymap.
-function M.in_table(bufnr, line, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+-- `opts` is accepted for signature symmetry with the operations and is
+-- deliberately unused: the predicate detects the dialect from the line.
+function M.in_table(bufnr, line, opts) -- luacheck: no unused args
+  bufnr = resolve_buf(bufnr)
   line = line or vim.fn.line(".")
-  opts = opts or {}
   local cur = vim.api.nvim_buf_get_lines(bufnr, line - 1, line, false)[1]
   if not cur then
     return false
@@ -177,7 +200,7 @@ function M.in_table(bufnr, line, opts)
 end
 
 function M.realign(bufnr, line, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   line = line or vim.fn.line(".")
   opts = opts or {}
   if not M.in_table(bufnr, line, opts) then
@@ -193,44 +216,70 @@ function M.realign(bufnr, line, opts)
   return true
 end
 
-local function cursor_to_cell(line_text, col_0_based, format)
-  if format == "simple" or format == "grid" then
-    -- Pipe-positioned for grid; column-range positioned for simple. Both
-    -- use a heuristic: scan delimiters on this line.
-    local delim = (format == "grid") and "|" or nil
-    if delim then
-      local positions = {}
-      for i = 1, #line_text do
-        if line_text:sub(i, i) == delim then
-          positions[#positions + 1] = i - 1
-        end
-      end
-      if #positions < 2 then
-        return nil
-      end
-      for k = 1, #positions - 1 do
-        if col_0_based >= positions[k] and col_0_based < positions[k + 1] then
-          return k
-        end
-      end
-      return #positions - 1
+-- Which parsed row covers buffer line `lnum`, and which buffer line does
+-- parsed row `idx` start on? A grid row can span several buffer lines, so
+-- neither is a plain offset from the table's first line.
+local function row_at(t, lnum)
+  for i, r in ipairs(t.rows) do
+    if r.first_line and lnum >= r.first_line and lnum <= (r.last_line or r.first_line) then
+      return i
     end
-    -- simple: count whitespace runs before col
-    local cell = 1
-    local in_space, prev_in_space = false, false
-    local seen_word = false
-    for i = 1, math.min(col_0_based + 1, #line_text) do
-      local c = line_text:sub(i, i)
-      in_space = (c == " " or c == "\t")
-      if not in_space then
-        seen_word = true
+  end
+  local idx = lnum - t.start_line + 1
+  if idx < 1 or idx > #t.rows then
+    return 1
+  end
+  return idx
+end
+
+local function row_lnum(t, idx)
+  local r = t.rows[idx]
+  if r and r.first_line then
+    return r.first_line
+  end
+  return t.start_line + idx - 1
+end
+
+-- A rst-simple data line has no cell delimiter, so its column boundaries
+-- come from a border line instead. Returns the 0-based column each cell
+-- starts at.
+local function simple_col_starts(border)
+  local starts = {}
+  local in_run = false
+  for i = 1, #border do
+    local c = border:sub(i, i)
+    if c == "=" or c == "-" then
+      if not in_run then
+        starts[#starts + 1] = i - 1
+        in_run = true
       end
-      if not in_space and prev_in_space and seen_word and i > 1 then
-        cell = cell + 1
-      end
-      prev_in_space = in_space
+    else
+      in_run = false
     end
-    return cell
+  end
+  return starts
+end
+
+local function simple_border(lines)
+  for _, l in ipairs(lines) do
+    if simple._is_separator_line(l) or simple._is_dash_line(l) then
+      return l
+    end
+  end
+  return nil
+end
+
+-- Which cell of `line_text` holds the 0-based column `col_0_based`?
+local function cursor_to_cell(t, line_text, col_0_based)
+  if t.format == "simple" then
+    local ranges = t.col_ranges or {}
+    local cell = nil
+    for i = 1, #ranges do
+      if col_0_based + 1 >= ranges[i].start then
+        cell = i
+      end
+    end
+    return cell or 1
   end
   local positions = {}
   for i = 1, #line_text do
@@ -249,37 +298,22 @@ local function cursor_to_cell(line_text, col_0_based, format)
   return #positions - 1
 end
 
-local function cell_content_col(line_text, target_cell, format)
-  if format == "grid" or format ~= "simple" then
-    local delim = "|"
-    local pipe_count = 0
-    for i = 1, #line_text do
-      if line_text:sub(i, i) == delim then
-        pipe_count = pipe_count + 1
-        if pipe_count == target_cell then
-          return i
-        end
-      end
-    end
-    return 0
+-- 0-based column of the first content character of `cell` on parsed row
+-- `idx`, given `lines`, the table's buffer lines starting at t.start_line.
+local function cell_content_col(t, lines, idx, cell)
+  local line_text = lines[row_lnum(t, idx) - t.start_line + 1] or ""
+  if t.format == "simple" then
+    local starts = simple_col_starts(simple_border(lines) or line_text)
+    return starts[cell] or 0
   end
-  -- simple: skip target_cell-1 whitespace runs
-  local cell, prev_space, seen_word = 1, true, false
+  local seen = 0
   for i = 1, #line_text do
-    local c = line_text:sub(i, i)
-    local is_space = (c == " " or c == "\t")
-    if not is_space then
-      seen_word = true
-    end
-    if not is_space and prev_space and seen_word then
-      if cell == target_cell then
-        return i - 1
-      end
-      if cell ~= 1 or i ~= 1 then
-        cell = cell + 1
+    if line_text:sub(i, i) == "|" then
+      seen = seen + 1
+      if seen == cell then
+        return i + 1
       end
     end
-    prev_space = is_space
   end
   return 0
 end
@@ -321,7 +355,7 @@ local function find_data_row(rows, idx, dir)
 end
 
 function M.tab(bufnr, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   opts = opts or {}
   local lnum = vim.fn.line(".")
   local col = vim.fn.col(".") - 1
@@ -331,6 +365,22 @@ function M.tab(bufnr, opts)
   local t = parse_buffer(bufnr, lnum, opts)
   if not t then
     return false
+  end
+
+  -- The cell under the cursor has to be read off the line as it is now;
+  -- realigning first would move the columns out from under `col`.
+  local row_idx = row_at(t, lnum)
+  local cur_row = t.rows[row_idx]
+  local cur_cell
+  if cur_row and (cur_row.sep or cur_row.block) then
+    local nxt = find_data_row(t.rows, row_idx, 1)
+    if not nxt then
+      return true
+    end
+    row_idx, cur_cell = nxt, 0
+  else
+    local orig = vim.api.nvim_buf_get_lines(bufnr, lnum - 1, lnum, false)[1] or ""
+    cur_cell = cursor_to_cell(t, orig, col) or 1
   end
 
   local sub_opts = setmetatable({ dialect = t.dialect }, { __index = opts })
@@ -343,20 +393,6 @@ function M.tab(bufnr, opts)
     vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line, false, new_lines)
   end
 
-  local row_idx = lnum - t.start_line + 1
-  if row_idx < 1 or row_idx > #t.rows then
-    row_idx = 1
-  end
-  local cur_row = t.rows[row_idx]
-  if cur_row and (cur_row.sep or cur_row.block) then
-    local nxt = find_data_row(t.rows, row_idx, 1)
-    if not nxt then
-      return true
-    end
-    row_idx = nxt
-  end
-  local cur_line = new_lines[row_idx] or ""
-  local cur_cell = cursor_to_cell(cur_line, col, t.format) or 1
   local col_count = col_count_of(t.rows)
 
   local target_row, target_cell
@@ -372,27 +408,31 @@ function M.tab(bufnr, opts)
         for _ = 1, col_count do
           empty.cells[#empty.cells + 1] = ""
         end
-        t.rows[#t.rows + 1] = empty
+        -- A trailing `|===` closes an asciidoc table, so the new row goes
+        -- above it rather than outside the table.
+        local at = #t.rows + 1
+        while at > 1 and t.rows[at - 1].block do
+          at = at - 1
+        end
+        table.insert(t.rows, at, empty)
         new_lines = M.align(t.rows, t.indent, sub_opts)
         -- Replace the table's range only — `t.end_line + 1` would also
         -- replace the line AFTER the table, clobbering it.
         vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line, false, new_lines)
-        target_row, target_cell = #t.rows, 1
+        target_row, target_cell = at, 1
       else
         return true
       end
     end
   end
 
-  local target_lnum = t.start_line + target_row - 1
-  local target_line = new_lines[target_row]
-  local content_col = cell_content_col(target_line, target_cell, t.format)
-  vim.api.nvim_win_set_cursor(0, { target_lnum, content_col + 1 })
+  local target_lnum = row_lnum(t, target_row)
+  set_cursor(bufnr, target_lnum, cell_content_col(t, new_lines, target_row, target_cell))
   return true
 end
 
 function M.shift_tab(bufnr, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   opts = opts or {}
   local lnum = vim.fn.line(".")
   local col = vim.fn.col(".") - 1
@@ -404,6 +444,21 @@ function M.shift_tab(bufnr, opts)
     return false
   end
 
+  local row_idx = row_at(t, lnum)
+  local cur_row = t.rows[row_idx]
+  local cur_cell
+  if cur_row and (cur_row.sep or cur_row.block) then
+    local prev = find_data_row(t.rows, row_idx, -1)
+    if not prev then
+      return false
+    end
+    row_idx = prev
+    cur_cell = #t.rows[row_idx].cells + 1
+  else
+    local orig = vim.api.nvim_buf_get_lines(bufnr, lnum - 1, lnum, false)[1] or ""
+    cur_cell = cursor_to_cell(t, orig, col) or 1
+  end
+
   local sub_opts = setmetatable({ dialect = t.dialect }, { __index = opts })
   local new_lines = M.align(t.rows, t.indent, sub_opts)
   -- Same no-op-undo guard as M.tab.
@@ -411,21 +466,6 @@ function M.shift_tab(bufnr, opts)
   if not _lines_equal(existing, new_lines) then
     vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line, false, new_lines)
   end
-
-  local row_idx = lnum - t.start_line + 1
-  if row_idx < 1 or row_idx > #t.rows then
-    row_idx = 1
-  end
-  local cur_row = t.rows[row_idx]
-  if cur_row and (cur_row.sep or cur_row.block) then
-    local prev = find_data_row(t.rows, row_idx, -1)
-    if not prev then
-      return false
-    end
-    row_idx = prev
-  end
-  local cur_line = new_lines[row_idx] or ""
-  local cur_cell = cursor_to_cell(cur_line, col, t.format) or 1
 
   local target_row, target_cell
   if cur_cell > 1 then
@@ -442,10 +482,8 @@ function M.shift_tab(bufnr, opts)
     end
   end
 
-  local target_lnum = t.start_line + target_row - 1
-  local target_line = new_lines[target_row]
-  local content_col = cell_content_col(target_line, target_cell, t.format)
-  vim.api.nvim_win_set_cursor(0, { target_lnum, content_col + 1 })
+  local target_lnum = row_lnum(t, target_row)
+  set_cursor(bufnr, target_lnum, cell_content_col(t, new_lines, target_row, target_cell))
   return true
 end
 
@@ -460,7 +498,7 @@ end
 -- engines) should NOT call attach(); see README "Integration with
 -- autocomplete" for the recommended pattern.
 function M.attach(bufnr, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   opts = opts or {}
 
   local function feed_literal(key)
@@ -505,7 +543,7 @@ end
 -- Returns true on success, false if the cursor isn't inside a table.
 
 local function apply_op(bufnr, line, opts, fn)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   line = line or vim.fn.line(".")
   opts = opts or {}
   if not M.in_table(bufnr, line, opts) then
@@ -516,12 +554,12 @@ local function apply_op(bufnr, line, opts, fn)
     return false, nil, nil
   end
 
-  local row_idx = line - t.start_line + 1
+  local row_idx = row_at(t, line)
   local col_idx = nil
   if vim.api.nvim_get_current_buf() == bufnr then
     local cur_col = vim.fn.col(".") - 1
     local cur_line = vim.fn.getline(line) or ""
-    col_idx = cursor_to_cell(cur_line, cur_col, t.format) or 1
+    col_idx = cursor_to_cell(t, cur_line, cur_col) or 1
   end
 
   local new_rows = fn(t.rows, row_idx, col_idx, t.dialect)
@@ -535,44 +573,88 @@ local function apply_op(bufnr, line, opts, fn)
   return true, t, row_idx
 end
 
+-- How many data rows of `rows` are at or above `idx`? Aligning can add
+-- separator rows (a grid table grows a border between two data rows), so a
+-- row survives a rewrite by its data-row ordinal, not by its index.
+local function data_ordinal(rows, idx)
+  local n = 0
+  for i = 1, math.min(idx, #rows) do
+    if not rows[i].sep and not rows[i].block then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+-- Park the cursor on the first cell of the `ordinal`th data row of the
+-- table at `anchor`, re-reading it so the row's buffer lines are current.
+local function goto_data_row(bufnr, anchor, opts, ordinal)
+  bufnr = resolve_buf(bufnr)
+  local total = vim.api.nvim_buf_line_count(bufnr)
+  local t = parse_buffer(bufnr, math.max(1, math.min(anchor, total)), opts)
+  if not t then
+    return
+  end
+  local idx, n = #t.rows, 0
+  for i, r in ipairs(t.rows) do
+    if not r.sep and not r.block then
+      n = n + 1
+      if n == ordinal then
+        idx = i
+        break
+      end
+    end
+  end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, t.start_line - 1, t.end_line, false)
+  set_cursor(bufnr, row_lnum(t, idx), cell_content_col(t, lines, idx, 1))
+end
+
 function M.insert_row_below(bufnr, line, opts)
-  local ok, t, row_idx = apply_op(bufnr, line, opts, function(rows, ri)
-    return ops.insert_row_below(rows, ri)
+  local target
+  local ok, t = apply_op(bufnr, line, opts, function(rows, ri)
+    local out = ops.insert_row_below(rows, ri)
+    target = data_ordinal(out, ri + 1)
+    return out
   end)
-  if ok and t and row_idx then
-    vim.api.nvim_win_set_cursor(0, { t.start_line + row_idx, #(t.indent or "") + 2 })
+  if ok and t and target then
+    goto_data_row(bufnr, t.start_line, opts, target)
   end
   return ok
 end
 
 function M.insert_row_above(bufnr, line, opts)
-  local ok, t, row_idx = apply_op(bufnr, line, opts, function(rows, ri)
-    return ops.insert_row_above(rows, ri)
+  local target
+  local ok, t = apply_op(bufnr, line, opts, function(rows, ri)
+    local out = ops.insert_row_above(rows, ri)
+    target = data_ordinal(out, ri)
+    return out
   end)
-  if ok and t and row_idx then
-    vim.api.nvim_win_set_cursor(0, { t.start_line + row_idx - 1, #(t.indent or "") + 2 })
+  if ok and t and target then
+    goto_data_row(bufnr, t.start_line, opts, target)
   end
   return ok
 end
 
 function M.delete_row(bufnr, line, opts)
-  return (apply_op(bufnr, line, opts, function(rows, ri)
-    return ops.delete_row(rows, ri)
-  end))
+  return (
+    apply_op(bufnr, line, opts, function(rows, ri, _, dialect)
+      return ops.delete_row(rows, ri, dialect)
+    end)
+  )
 end
 
 function M.move_row_up(bufnr, line, opts)
   return (
-    apply_op(bufnr, line, opts, function(rows, ri)
-      return ops.move_row_up(rows, ri)
+    apply_op(bufnr, line, opts, function(rows, ri, _, dialect)
+      return ops.move_row_up(rows, ri, dialect)
     end)
   )
 end
 
 function M.move_row_down(bufnr, line, opts)
   return (
-    apply_op(bufnr, line, opts, function(rows, ri)
-      return ops.move_row_down(rows, ri)
+    apply_op(bufnr, line, opts, function(rows, ri, _, dialect)
+      return ops.move_row_down(rows, ri, dialect)
     end)
   )
 end
@@ -626,8 +708,8 @@ function M.sort(bufnr, line, opts)
   local dir = opts.dir or "asc"
   local mode = opts.mode or "auto"
   return (
-    apply_op(bufnr, line, opts, function(rows, _, ci)
-      return ops.sort(rows, opts.col or ci or 1, dir, mode)
+    apply_op(bufnr, line, opts, function(rows, ri, ci)
+      return ops.sort(rows, opts.col or ci or 1, dir, mode, ri)
     end)
   )
 end
@@ -651,7 +733,7 @@ end
 -- Insert a new empty row below the current row and place the cursor at
 -- the first cell. Useful for <CR> / <M-CR> bindings.
 function M.cr(bufnr, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   opts = opts or {}
   local lnum = vim.fn.line(".")
   if not M.in_table(bufnr, lnum, opts) then
@@ -662,25 +744,17 @@ function M.cr(bufnr, opts)
     return false
   end
 
-  local row_idx = lnum - t.start_line + 1
-  if row_idx < 1 or row_idx > #t.rows then
-    return false
-  end
+  local row_idx = row_at(t, lnum)
   local cur = t.rows[row_idx]
   if cur and (cur.sep or cur.block) then
-    local nxt = find_data_row(t.rows, row_idx, 1)
-    row_idx = nxt or row_idx
+    row_idx = find_data_row(t.rows, row_idx, 1) or find_data_row(t.rows, row_idx, -1) or row_idx
   end
 
   local new_rows = ops.insert_row_below(t.rows, row_idx)
   local sub_opts = setmetatable({ dialect = t.dialect }, { __index = opts })
   local new_lines = M.align(new_rows, t.indent, sub_opts)
   vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line, false, new_lines)
-
-  local target_lnum = t.start_line + row_idx
-  local target_line = new_lines[row_idx + 1] or ""
-  local content_col = cell_content_col(target_line, 1, t.format)
-  vim.api.nvim_win_set_cursor(0, { target_lnum, content_col + 1 })
+  goto_data_row(bufnr, t.start_line, opts, data_ordinal(new_rows, row_idx + 1))
   return true
 end
 
@@ -690,7 +764,7 @@ end
 -- Copy the cell directly above the cursor cell into the cursor cell.
 -- Mirrors org-table-copy-down (Emacs `S-RET`).
 function M.copy_cell_down(bufnr, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   opts = opts or {}
   local lnum = vim.fn.line(".")
   local cur_col = vim.fn.col(".") - 1
@@ -702,9 +776,12 @@ function M.copy_cell_down(bufnr, opts)
     return false
   end
 
-  local row_idx = lnum - t.start_line + 1
+  local row_idx = row_at(t, lnum)
   local cur_line = vim.fn.getline(lnum) or ""
-  local cell_idx = cursor_to_cell(cur_line, cur_col, t.format) or 1
+  local cell_idx = cursor_to_cell(t, cur_line, cur_col) or 1
+  if t.rows[row_idx].sep or t.rows[row_idx].block then
+    return false
+  end
   local prev = find_data_row(t.rows, row_idx, -1)
   if not prev then
     return false
@@ -723,7 +800,7 @@ end
 -- The popup is a single-line scratch buffer; <CR> writes back, <Esc>
 -- cancels.
 function M.edit_cell(bufnr, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   opts = opts or {}
   local lnum = vim.fn.line(".")
   local cur_col = vim.fn.col(".") - 1
@@ -735,8 +812,8 @@ function M.edit_cell(bufnr, opts)
     return false
   end
 
-  local row_idx = lnum - t.start_line + 1
-  local cell_idx = cursor_to_cell(vim.fn.getline(lnum) or "", cur_col, t.format) or 1
+  local row_idx = row_at(t, lnum)
+  local cell_idx = cursor_to_cell(t, vim.fn.getline(lnum) or "", cur_col) or 1
   local cell_text = (t.rows[row_idx] and t.rows[row_idx].cells[cell_idx]) or ""
 
   local pop = vim.api.nvim_create_buf(false, true)
@@ -797,7 +874,7 @@ end
 
 -- Convert the table at the cursor to a different dialect, in place.
 function M.convert(bufnr, line, target_dialect, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   line = line or vim.fn.line(".")
   opts = opts or {}
   if not M.in_table(bufnr, line, opts) then
@@ -816,7 +893,7 @@ end
 -- Import a CSV/TSV file into the buffer at `line` as a `dialect`-style
 -- table. opts.delim auto-detects from the file extension or argument.
 function M.import_csv(bufnr, line, path, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   line = line or vim.fn.line(".")
   opts = opts or {}
   local io_mod = require("tablature.io")
@@ -828,8 +905,9 @@ function M.import_csv(bufnr, line, path, opts)
   f:close()
   local delim = opts.delim or (path:match("%.tsv$") and "\t") or ","
   local cells = io_mod.parse_csv(text, { delim = delim })
-  local rows = io_mod.rows_from_cells(cells, opts)
   local target = opts.dialect or "org"
+  local sub_opts = setmetatable({ dialect = target }, { __index = opts })
+  local rows = io_mod.rows_from_cells(cells, sub_opts)
   local out = M.align(rows, "", { dialect = target })
   vim.api.nvim_buf_set_lines(bufnr, line - 1, line - 1, false, out)
   return true
@@ -837,7 +915,7 @@ end
 
 -- Export the table at the cursor to CSV/TSV at `path`.
 function M.export_csv(bufnr, line, path, opts)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = resolve_buf(bufnr)
   line = line or vim.fn.line(".")
   opts = opts or {}
   local io_mod = require("tablature.io")
