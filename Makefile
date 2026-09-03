@@ -46,6 +46,10 @@ test-only:
 
 lint:
 	@stylua --check lua/ tests/
+	@command -v luacheck >/dev/null || { \
+	  echo "luacheck not on PATH -- install with: luarocks install luacheck"; \
+	  exit 1; }
+	@luacheck lua/
 
 lint-doc:
 	@test -d $(DEPS_DIR)/vim-vimhelplint || (echo "vim-vimhelplint not in $(DEPS_DIR)/ -- run 'make deps'" && exit 1)
