@@ -36,12 +36,13 @@ do
   local p = assert(t.parse(lines, 1, { dialect = "org" }))
   local out = t.align(p.rows, "", { dialect = "org" })
   -- Visually all rows must line up. Every output line should have the
-  -- same number of `|` characters and equal display width.
-  local target_pipes = nil
+  -- same number of column delimiters and equal display width. The org
+  -- separator row spells its inner delimiters `+`.
+  local target_delims = nil
   for _, l in ipairs(out) do
-    local _, n = l:gsub("|", "")
-    target_pipes = target_pipes or n
-    assert(n == target_pipes, "consistent pipe count: " .. l)
+    local _, n = l:gsub("[|+]", "")
+    target_delims = target_delims or n
+    assert(n == target_delims, "consistent delimiter count: " .. l)
   end
   -- Display widths must match across all rows.
   local first = vim.fn.strdisplaywidth(out[1])

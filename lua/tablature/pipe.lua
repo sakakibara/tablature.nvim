@@ -4,8 +4,11 @@
 --   | cell | cell |
 --
 -- Per-dialect quirks:
---   org        — separator rows are `|---+---|`. Optional alignment row
---                with `<l>` / `<r>` / `<c>` markers in row 2.
+--   org        — separator rows are `|---+---|`. Column alignment follows
+--                Emacs `org-table-align`: an `<l>` / `<r>` / `<c>` marker
+--                cell fixes its column, otherwise a column right-aligns
+--                when at least `org-table-number-fraction` of its
+--                non-empty cells match `org-table-number-regexp`.
 --   markdown   — separator row is `|---|`. Cells `:--`, `--:`, `:--:` in
 --                the separator row set per-column alignment.
 --   asciidoc   — pipe cells, but `|===` lines mark block boundaries and
@@ -72,23 +75,21 @@ local function strip_outer_pipes(txt, double)
   return (txt:gsub("^%s*|", ""):gsub("|%s*$", ""))
 end
 
-local function is_separator_cells(cells, dialect)
+-- Org decides positionally, the way `org-table-to-lisp` does: a row is a
+-- rule iff the character right after the leading `|` is `-`. So `| - |` is
+-- a data cell there, while markdown's delimiter row is defined by its
+-- content and `| --- |` is a rule.
+local function is_separator_row(txt, cells, dialect)
+  if dialect == "jira" or dialect == "asciidoc" then
+    return false
+  end
+  if dialect == "org" then
+    return txt:match("^%s*|%-") ~= nil
+  end
   local has_dash = false
   for _, c in ipairs(cells) do
-    if c == "" then
-      -- empty: ok
-    elseif dialect == "markdown" or dialect == "any" then
-      if c:match("^:?%-+:?$") then
-        has_dash = true
-      elseif c:match("^[%-+]+$") then
-        has_dash = true
-      else
-        return false
-      end
-    elseif dialect == "jira" or dialect == "asciidoc" then
-      return false
-    else
-      if c:match("^[%-+]+$") then
+    if c ~= "" then
+      if c:match("^:?%-+:?$") or c:match("^[%-+]+$") then
         has_dash = true
       else
         return false
@@ -129,6 +130,61 @@ local function alignment_from_org_marker_row(rows)
   return markers
 end
 
+-- Emacs `org-table-number-regexp`, split into the alternatives Lua
+-- patterns can express. Emacs matches it with `case-fold-search` on, so
+-- the letters accept either case.
+local ORG_NUMBER_PATTERNS = {
+  "^[<>]?[-+^.0-9]*%d[-+^.0-9eEdDxX()%%:]*$",
+  "^[<>]?[-+]?0[xX][%x.]+$",
+  "^[<>]?[-+]?%d+#[0-9a-zA-Z.]+$",
+  "^[nN][aA][nN]$",
+  "^[-+uU]?[iI][nN][fF]$",
+}
+
+local ORG_NUMBER_FRACTION = 0.5
+
+local function is_org_number(cell)
+  for _, p in ipairs(ORG_NUMBER_PATTERNS) do
+    if cell:match(p) then
+      return true
+    end
+  end
+  return false
+end
+
+local function alignment_from_org_columns(rows, col_count)
+  local markers = {}
+  for c = 1, col_count do
+    local fixed, numbers, non_empty = nil, 0, 0
+    for _, r in ipairs(rows) do
+      if not r.sep and not r.block then
+        local cell = r.cells[c] or ""
+        if cell ~= "" then
+          local marker = cell:match("^<([lrcLRC])%d*>$")
+          if marker then
+            -- Emacs finds the marker case-insensitively but only knows the
+            -- lowercase alignments, so an uppercase one pads as left.
+            fixed = marker:match("[lrc]") or "l"
+            break
+          end
+          non_empty = non_empty + 1
+          if is_org_number(cell) then
+            numbers = numbers + 1
+          end
+        end
+      end
+    end
+    if fixed then
+      markers[c] = fixed
+    elseif numbers >= ORG_NUMBER_FRACTION * non_empty then
+      markers[c] = "r"
+    else
+      markers[c] = "l"
+    end
+  end
+  return markers
+end
+
 local function md_align_from_cell(cell)
   local left = cell:sub(1, 1) == ":"
   local right = cell:sub(-1) == ":"
@@ -161,11 +217,13 @@ local function alignment_from_markdown_sep(rows)
   return nil
 end
 
-local function detect_alignment(rows, dialect)
+local function detect_alignment(rows, dialect, col_count)
   if dialect == "markdown" then
     return alignment_from_markdown_sep(rows)
   elseif dialect == "any" then
     return alignment_from_org_marker_row(rows) or alignment_from_markdown_sep(rows)
+  elseif dialect == "org" then
+    return alignment_from_org_columns(rows, col_count)
   end
   return alignment_from_org_marker_row(rows)
 end
@@ -211,7 +269,7 @@ function M.parse(buf_lines, line, opts)
       local cells = split_pipe_cells(body)
       rows[#rows + 1] = {
         cells = cells,
-        sep = is_separator_cells(cells, dialect),
+        sep = is_separator_row(txt, cells, dialect),
         raw = txt,
       }
     end
@@ -284,11 +342,39 @@ local function emit_data_row(cells, widths, alignment, col_count)
   return parts
 end
 
+-- A table with nothing but hlines has no fields to size, so org takes the
+-- column count from the crossings already in the first row.
+local function org_crossing_count(rows)
+  for _, r in ipairs(rows) do
+    if not r.sep and not r.block then
+      return nil
+    end
+  end
+  local raw = rows[1] and rows[1].raw
+  if not raw then
+    return nil
+  end
+  local n = 1
+  for _ in raw:gmatch("%+") do
+    n = n + 1
+  end
+  return n
+end
+
 function M.align(rows, indent, opts)
   indent = indent or ""
   local dialect = opts.dialect or "org"
   local col_count, widths = col_count_and_widths(rows)
-  local alignment = detect_alignment(rows, dialect)
+  if dialect == "org" then
+    local n = org_crossing_count(rows)
+    if n then
+      col_count, widths = n, {}
+      for c = 1, n do
+        widths[c] = 1
+      end
+    end
+  end
+  local alignment = detect_alignment(rows, dialect, col_count)
 
   local out = {}
   for ri, r in ipairs(rows) do
@@ -306,13 +392,8 @@ function M.align(rows, indent, opts)
           parts[c] = string.rep("-", widths[c] + 2)
         end
       end
-      out[ri] = indent .. "|" .. table.concat(parts, "|") .. "|"
-    elseif dialect == "org" and alignment and ri == 2 then
-      local parts = {}
-      for c = 1, col_count do
-        parts[c] = " " .. U.pad_to(r.cells[c] or "", widths[c]) .. " "
-      end
-      out[ri] = indent .. "|" .. table.concat(parts, "|") .. "|"
+      local join = (dialect == "org") and "+" or "|"
+      out[ri] = indent .. "|" .. table.concat(parts, join) .. "|"
     else
       local parts = emit_data_row(r.cells, widths, alignment, col_count)
       if dialect == "jira" and r.header then

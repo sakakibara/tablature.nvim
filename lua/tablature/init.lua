@@ -2,8 +2,8 @@
 --
 -- Supported dialects (set via opts.dialect):
 --
---   org         — `| a |--+--| b |` with optional `<l>` / `<r>` / `<c>`
---                 alignment markers in row 2.       (default)
+--   org         — `| a |--+--| b |`, aligned the way Emacs
+--                 `org-table-align` does.           (default)
 --   markdown    — `| a |---| b |` with `:--`, `--:`, `:--:` per-column
 --                 alignment in the separator row. (GFM, Pandoc-pipe.)
 --   asciidoc    — pipe cells with `|===` block delimiters at the top and

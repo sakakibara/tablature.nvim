@@ -224,8 +224,8 @@ Terminal.app and Linux console may not).
 Pass `opts.dialect` to any function to force a specific format. `any`
 (the default) autodetects from the buffer.
 >
-    org           | a |---+---| b |   with optional <l>/<r>/<c> markers
-                                       in row 2
+    org           | a |---+---| b |   column alignment follows Emacs
+                                       `org-table-align`
 
     markdown      | a |-------| b |   with :--- / ---: / :---: alignment
                                        in the separator row
@@ -246,6 +246,23 @@ Pass `opts.dialect` to any function to force a specific format. `any`
                   =====  =====
 
     any           autodetect (default)
+<
+                                                     *tablature-org-alignment*
+The `org` dialect reproduces Emacs `org-table-align`, so a file edited in
+both places stays byte-stable:
+
+- A column is right-aligned when at least half of its non-empty cells
+  look like numbers (`12`, `2.4e-08`, `0xFF`, `2#1010`, `>3.5`,
+  `4.034+-0.02`, `12:30`, `nan`, `-inf`), left-aligned otherwise.
+- A cell of the form `<l>`, `<r>`, `<c>` (optionally with a width digit,
+  `<r10>`) fixes the alignment of its column. The first such cell in the
+  column wins, and it is padded like every other cell in it.
+- A row is a horizontal rule when the character right after its leading
+  bar is `-`. Rules are emitted with `+` at the column crossings, and a
+  spaced dash stays a data cell:
+>
+    |---+---|       horizontal rule
+    | - | - |       two cells holding a dash
 <
 
 ==============================================================================

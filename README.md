@@ -6,10 +6,10 @@ dialects, import/export CSV. Works with org, Markdown, AsciiDoc, Jira,
 RST grid, and RST simple formats.
 
 ```
-|name|qty|             | name |   qty |
-|---+--|       →       |------+-------|
-|a|1|                  | a    |     1 |
-|beta|22|              | beta |    22 |
+|name|qty|             | name | qty |
+|---+--|       →       |------+-----|
+|a|1|                  | a    |   1 |
+|beta|22|              | beta |  22 |
 ```
 
 ## Features
@@ -184,7 +184,7 @@ Forced via `opts.dialect` on any function. `any` (the default)
 autodetects from the buffer.
 
 ```
-org           | a |---+---| b |   with optional <l> / <r> / <c> alignment markers in row 2
+org           | a |---+---| b |   column alignment follows Emacs org-table-align
 markdown      | a |-------| b |   with :--- / ---: / :---: alignment in the separator row
 asciidoc      |===                block delimiter; cells use single |
               | a | b |
@@ -199,6 +199,21 @@ rst-simple    =====  =====        space-aligned cells, ===/--- separators
               =====  =====
 any           autodetect (default)
 ```
+
+### org column alignment
+
+The `org` dialect reproduces Emacs `org-table-align`, so a file edited in
+both places stays byte-stable:
+
+- A column is right-aligned when at least half of its non-empty cells look
+  like numbers (`12`, `2.4e-08`, `0xFF`, `2#1010`, `>3.5`, `4.034+-0.02`,
+  `12:30`, `nan`, `-inf`), left-aligned otherwise.
+- A cell of the form `<l>`, `<r>`, `<c>` (optionally with a width digit,
+  `<r10>`) fixes the alignment of its column. The first such cell in the
+  column wins, and it is padded like every other cell in it.
+- A row is a horizontal rule when the character right after its leading `|`
+  is `-`, so `|---+---|` is a rule but `| - |` is a cell holding a dash.
+  Rules are emitted with `+` at the column crossings.
 
 ## API
 
