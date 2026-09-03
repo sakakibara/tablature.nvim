@@ -939,6 +939,26 @@ end
 M.ops = ops
 M.io = require("tablature.io")
 
+-- Behaviour a dependent plugin can require of the installed tablature
+-- before it delegates. A flag is added when behaviour a dependent
+-- relies on changes; a published flag is never removed and never
+-- repurposed, so `capabilities[name] == true` keeps meaning what it
+-- meant when the dependent was written.
+--
+--   org_table_align       the org dialect aligns byte-identically to
+--                         Emacs `org-table-align`: "+" at the crossings
+--                         of a rule row, a numeric column right-aligned,
+--                         and a "<r>" / "<l>" / "<c>" marker anywhere in
+--                         a column fixing that column's alignment.
+--   org_positional_hrule  a row of an org table is a horizontal rule
+--                         when the character after its leading "|" is
+--                         "-", the way org classifies one while parsing,
+--                         so a cell holding "-" stays a cell.
+M.capabilities = {
+  org_table_align = true,
+  org_positional_hrule = true,
+}
+
 -- ---------------------------------------------------------------------------
 -- setup(): one-call wiring. Optional — every operation works without it.
 

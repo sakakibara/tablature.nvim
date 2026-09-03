@@ -275,6 +275,7 @@ tablature.parse(buf_lines, line, opts?)   -- pure: returns { rows, indent, … }
 tablature.align(rows, indent, opts?)      -- pure: returns list of lines
 tablature.ops                             -- pure-function structural transforms
 tablature.io                              -- CSV/TSV parse, serialise, convert
+tablature.capabilities                    -- named behaviour flags for dependents
 
 tablature.attach(bufnr?, {
   dialect = "org" | "markdown" | …,
@@ -310,6 +311,33 @@ spelling out:
   survives only into `org` and `rst-grid`, the dialects that can spell one.
   Column spans cross into `rst-grid` and `rst-simple` and row spans into
   `rst-grid`; every other target flattens them.
+
+### Capabilities
+
+A plugin that delegates its table editing to tablature cannot choose
+which revision a user's plugin manager leaves on disk, and tablature
+carries no version constant. `tablature.capabilities` is the supported
+way to ask what the installed copy does:
+
+```lua
+local ok, tablature = pcall(require, "tablature")
+local caps = ok and tablature.capabilities or {}
+if caps.org_table_align ~= true then
+  -- too old for what this plugin needs
+end
+```
+
+| Flag | Behaviour |
+| --- | --- |
+| `org_table_align` | The org dialect aligns byte-identically to Emacs `org-table-align`: `+` at the crossings of a rule row, a numeric column right-aligned, and a `<r>` / `<l>` / `<c>` marker anywhere in a column fixing that column's alignment. |
+| `org_positional_hrule` | A row of an org table is a horizontal rule when the character after its leading `\|` is `-`, the way org classifies one while parsing, so a cell holding `-` stays a cell. |
+
+A flag is added when behaviour a dependent relies on changes. A
+published flag is never removed and never repurposed, so
+`capabilities.<name> == true` keeps meaning what it meant when the
+dependent was written, and an absent flag always reads as "this
+tablature is older than that behaviour" -- a tablature predating the
+table itself has no `capabilities` field at all.
 
 ## Integration with autocomplete
 

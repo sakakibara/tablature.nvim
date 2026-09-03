@@ -16,6 +16,7 @@ CONTENTS                                                  *tablature-contents*
      9.2 Buffer operations ................ |tablature-api-buffer|
      9.3 attach() ......................... |tablature-api-attach|
      9.4 in_table() ....................... |tablature-api-in-table|
+     9.5 capabilities ..................... |tablature-api-capabilities|
  10. Integration with autocomplete ........ |tablature-integration|
      10.1 nvim-cmp ........................ |tablature-integration-cmp|
      10.2 blink.cmp ....................... |tablature-integration-blink|
@@ -404,6 +405,39 @@ isn't in a table.
     bounded number of neighbours (for `rst-simple` band detection)
     — never the full buffer. Safe to call on every keypress in a
     region-aware keymap.
+
+------------------------------------------------------------------------------
+9.5 capabilities                                  *tablature-api-capabilities*
+
+`tablature.capabilities`                              *tablature.capabilities*
+    Named flags a dependent plugin can require of the installed
+    tablature before it delegates to it. This is the supported way to
+    ask: tablature carries no version constant, and a plugin manager
+    can leave any revision on disk.
+>lua
+    local ok, tablature = pcall(require, "tablature")
+    local caps = ok and tablature.capabilities or {}
+    if caps.org_table_align ~= true then
+      -- too old for what this plugin needs
+    end
+<
+    A flag is added when behaviour a dependent relies on changes. A
+    published flag is never removed and never repurposed, so
+    `capabilities.<name> == true` keeps meaning what it meant when the
+    dependent was written, and an absent flag always reads as "this
+    tablature is older than that behaviour" -- a tablature predating
+    the table itself has no `capabilities` field at all.
+
+    org_table_align                            *tablature-cap-org-table-align*
+        The org dialect aligns byte-identically to Emacs
+        `org-table-align`: `+` at the crossings of a rule row, a
+        numeric column right-aligned, and a `<r>` / `<l>` / `<c>`
+        marker anywhere in a column fixing that column's alignment.
+
+    org_positional_hrule                  *tablature-cap-org-positional-hrule*
+        A row of an org table is a horizontal rule when the character
+        after its leading `|` is `-`, the way org classifies one while
+        parsing, so a cell holding `-` stays a cell.
 
 ==============================================================================
 10. Integration with autocomplete                      *tablature-integration*
