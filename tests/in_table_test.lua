@@ -59,6 +59,39 @@ with_buf({
 end)
 
 -- ---------------------------------------------------------------------------
+-- an empty row is a row however many of them stand in a run, so in_table
+-- answers what parse would
+
+do
+  local lines = { "===  ===", "a    b", "", "", "c    d", "===  ===" }
+  with_buf(lines, function(buf)
+    for i = 1, #lines do
+      local parsed = t.parse(lines, i, { dialect = "rst-simple" }) ~= nil
+      assert(
+        t.in_table(buf, i) == parsed,
+        "line "
+          .. i
+          .. ": in_table="
+          .. tostring(t.in_table(buf, i))
+          .. ", parse="
+          .. tostring(parsed)
+      )
+    end
+  end)
+end
+
+-- A blank line under a border that is not the top one closes the table, and
+-- both still say so.
+do
+  local lines = { "===  ===", "a    b", "===  ===", "", "prose" }
+  with_buf(lines, function(buf)
+    assert(not t.in_table(buf, 4), "the blank under the bottom border is outside")
+    assert(not t.in_table(buf, 5), "so is the line after it")
+    assert(t.parse(lines, 5, { dialect = "rst-simple" }) == nil, "and parse agrees")
+  end)
+end
+
+-- ---------------------------------------------------------------------------
 -- in_table is fast (no full-buffer scan)
 -- Build a buffer with 5,000 non-table lines and one table at the end.
 -- Calling in_table on a non-table line at line 1 should be cheap (only

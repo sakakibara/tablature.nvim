@@ -168,27 +168,40 @@ local function build_rows(data, seps, dialect)
         col_spans = U.deep_copy(r.col_spans),
       }
     end
-    local src_sep = seps[i]
-    if src_sep and i < #data and (interior_rules or i == first_sep) then
-      local b
-      -- A grid border whose segments are not all rules is where a cell
-      -- spanning rows is recorded, so it crosses over as it stands.
-      if spans and type(src_sep) == "table" and src_sep.seg_kind then
-        b = U.deep_copy(src_sep)
-        b.sep = true
-      else
+    -- Markdown's delimiter is not a rule that can sit wherever the source
+    -- drew one: it belongs on line two, and a table without it is a
+    -- paragraph.
+    if dialect == "markdown" then
+      if i == 1 then
         local sep_cells = {}
         for c = 1, #r.cells do
-          sep_cells[c] = "-"
+          sep_cells[c] = "---"
         end
-        b = {
-          cells = sep_cells,
-          sep = true,
-          sep_char = (dialect == "rst-simple") and "=" or nil,
-        }
+        rows[#rows + 1] = { cells = sep_cells, sep = true, header_sep = true }
       end
-      b.header_sep = (i == first_sep) or nil
-      rows[#rows + 1] = b
+    else
+      local src_sep = seps[i]
+      if src_sep and i < #data and (interior_rules or i == first_sep) then
+        local b
+        -- A grid border whose segments are not all rules is where a cell
+        -- spanning rows is recorded, so it crosses over as it stands.
+        if spans and type(src_sep) == "table" and src_sep.seg_kind then
+          b = U.deep_copy(src_sep)
+          b.sep = true
+        else
+          local sep_cells = {}
+          for c = 1, #r.cells do
+            sep_cells[c] = "-"
+          end
+          b = {
+            cells = sep_cells,
+            sep = true,
+            sep_char = (dialect == "rst-simple") and "=" or nil,
+          }
+        end
+        b.header_sep = (i == first_sep) or nil
+        rows[#rows + 1] = b
+      end
     end
   end
   if dialect == "rst-simple" then
@@ -214,7 +227,7 @@ function M.rows_from_cells(cells_grid, opts)
 end
 
 local function csv_quote(s, delim)
-  if s:find('[\n"' .. delim .. "]") then
+  if s:find('[\r\n"' .. delim .. "]") then
     return '"' .. s:gsub('"', '""') .. '"'
   end
   return s

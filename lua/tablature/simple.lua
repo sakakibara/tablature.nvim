@@ -33,8 +33,41 @@ local function is_dash_line(s)
   return s and s:match("^%s*[-][-%s]*[-]%s*$") ~= nil
 end
 
-local function is_potential_data_line(s)
-  return s and s ~= "" and not s:match("^%s*$")
+local function is_blank_line(s)
+  return s == nil or s == "" or s:match("^%s*$") ~= nil
+end
+
+-- A row of empty cells renders as a whitespace-only line, so such a line is
+-- a data row while it sits inside the table. A `=` border followed by a
+-- blank line closes the table -- except the top border, the one with no
+-- other border above it in the same run of non-blank lines.
+local function blank_is_inside(buf_lines, i)
+  local above = buf_lines[i - 1]
+  if above == nil then
+    return false
+  end
+  if not is_separator_line(above) then
+    return true
+  end
+  for k = i - 2, 1, -1 do
+    if is_blank_line(buf_lines[k]) then
+      break
+    end
+    if is_separator_line(buf_lines[k]) then
+      return false
+    end
+  end
+  return true
+end
+
+local function is_potential_data_line(buf_lines, i)
+  if buf_lines[i] == nil then
+    return false
+  end
+  if is_blank_line(buf_lines[i]) then
+    return blank_is_inside(buf_lines, i)
+  end
+  return true
 end
 
 function M.is_table_line(s)
@@ -111,6 +144,7 @@ function M.parse(buf_lines, line, opts)
   if line < 1 or line > #buf_lines then
     return nil
   end
+  buf_lines = U.expand_tabs_lines(buf_lines)
 
   -- Walk back to find the start: prior separator line.
   local s = line
@@ -118,7 +152,7 @@ function M.parse(buf_lines, line, opts)
     if is_separator_line(buf_lines[s]) then
       break
     end
-    if not is_potential_data_line(buf_lines[s]) and not is_dash_line(buf_lines[s]) then
+    if not is_potential_data_line(buf_lines, s) then
       return nil
     end
     s = s - 1
@@ -132,7 +166,7 @@ function M.parse(buf_lines, line, opts)
   -- continues.
   while s > 2 do
     local k = s - 1
-    while k > 1 and is_potential_data_line(buf_lines[k]) and not is_separator_line(buf_lines[k]) do
+    while k > 1 and is_potential_data_line(buf_lines, k) and not is_separator_line(buf_lines[k]) do
       k = k - 1
     end
     if k < s - 1 and is_separator_line(buf_lines[k]) then
@@ -152,7 +186,10 @@ function M.parse(buf_lines, line, opts)
     if is_separator_line(txt) then
       seps[#seps + 1] = i
       e = i
-    elseif not is_potential_data_line(txt) then
+      if i == #buf_lines or is_blank_line(buf_lines[i + 1]) then
+        break
+      end
+    elseif not is_potential_data_line(buf_lines, i) then
       break
     end
   end
@@ -343,5 +380,6 @@ end
 
 M._is_separator_line = is_separator_line
 M._is_dash_line = is_dash_line
+M._is_potential_data_line = is_potential_data_line
 
 return M

@@ -83,5 +83,59 @@ do
   end
 end
 
+-- ---------------------------------------------------------------------------
+-- an all-empty row renders as a whitespace-only line and reads back as one
+
+do
+  local lines = { "===  ===", "a    b", "     ", "c    d", "===  ===" }
+  local p, out = render(lines, 2)
+  assert(#p.rows == 5, "the empty row is a row: " .. #p.rows)
+  assert(p.rows[3].cells[1] == "" and p.rows[3].cells[2] == "", "empty row has empty cells")
+  assert(out[3]:match("^%s*$"), "empty row renders whitespace-only: " .. vim.inspect(out[3]))
+
+  render({ "===  ===", "     ", "a    b", "===  ===", "c    d", "===  ===" }, 3)
+  render({ "===  ===", "a    b", "     ", "===  ===", "c    d", "===  ===" }, 2)
+end
+
+-- A blank line after a border closes the table, so two tables a blank line
+-- apart stay two tables.
+do
+  local lines = { "===  ===", "a    b", "===  ===", "", "===  ===", "c    d", "===  ===" }
+  local first = assert(t.parse(lines, 2, { dialect = "rst-simple" }))
+  assert(first.start_line == 1 and first.end_line == 3, "first table ends at its own border")
+  local second = assert(t.parse(lines, 6, { dialect = "rst-simple" }))
+  assert(second.start_line == 5 and second.end_line == 7, "second table starts after the blank")
+  assert(
+    t.parse(lines, 4, { dialect = "rst-simple" }) == nil,
+    "the blank between belongs to neither"
+  )
+end
+
+-- ---------------------------------------------------------------------------
+-- a tab is read at a stop of 8 and kept as the spaces it stood for, so a
+-- cell holding one has a width of its own wherever the layout puts it
+
+do
+  local p, out = render({ "==========  =====", "ab\tcd      q", "==========  =====" }, 2)
+  assert(p.rows[2].cells[1] == "ab      cd", "tab expanded: " .. vim.inspect(p.rows[2].cells[1]))
+  assert(
+    p.rows[2].cells[2] == "q",
+    "the next cell is untouched: " .. vim.inspect(p.rows[2].cells[2])
+  )
+  for _, l in ipairs(out) do
+    assert(not l:find("\t", 1, true), "no tab reaches the output: " .. vim.inspect(l))
+  end
+end
+
+-- The stop is counted from the tab's own column in the line, not from the
+-- start of the cell it sits in, so the same cell text is a different width
+-- depending on the column the cell begins at.
+do
+  local two = assert(t.parse({ "===  ==========", "q    ab\tcd", "===  ==========" }, 2, {
+    dialect = "rst-simple",
+  }))
+  assert(two.rows[2].cells[2] == "ab cd", vim.inspect(two.rows[2].cells[2]))
+end
+
 io.write("tablature simple ok\n")
 os.exit(0)

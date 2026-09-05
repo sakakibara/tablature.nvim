@@ -104,11 +104,74 @@ do
 end
 
 do
+  -- A border is not a row, so it does not move: pandoc reads the swapped
+  -- grid as an extra empty row and the swapped simple table as a paragraph.
+  local grid = rows_from({ "+---+", "| a |", "+===+", "| b |", "+---+" }, { dialect = "rst-grid" })
+  assert(ops.move_row_up(grid, 5, "rst-grid") == nil, "grid bottom border stays put")
+  assert(ops.move_row_down(grid, 1, "rst-grid") == nil, "grid top border stays put")
+  assert(ops.move_row_up(grid, 3, "rst-grid") == nil, "grid header border stays put")
+
+  local simple = rows_from({ "===  ===", "a    b", "===  ===", "c    d", "===  ===" }, {
+    dialect = "rst-simple",
+  })
+  assert(ops.move_row_down(simple, 1, "rst-simple") == nil, "simple top border stays put")
+  assert(ops.move_row_up(simple, 5, "rst-simple") == nil, "simple bottom border stays put")
+end
+
+do
   local rows = rows_from({ "| a | b |", "|---|---|", "| 1 | 2 |" })
   local out = ops.insert_column_right(rows, 1)
   for _, r in ipairs(out) do
     if not r.sep then
       assert(#r.cells == 3, "data rows widened")
+    end
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- a column operation must not drop a cell that spans columns
+
+do
+  local GRID = {
+    "+------+------+",
+    "| aa   | bb   |",
+    "+------+------+",
+    "| SPANNING    |",
+    "+------+------+",
+    "| cc   | dd   |",
+    "+------+------+",
+  }
+  local SIMPLE = {
+    "======  ======",
+    "aa      bb    ",
+    "SPANNING      ",
+    "--------------",
+    "cc      dd    ",
+    "======  ======",
+  }
+  local cases = {
+    { lines = GRID, dialect = "rst-grid" },
+    { lines = SIMPLE, dialect = "rst-simple" },
+  }
+  local names = {
+    "insert_column_left",
+    "insert_column_right",
+    "move_column_right",
+    "move_column_left",
+    "delete_column",
+  }
+  for _, case in ipairs(cases) do
+    for _, name in ipairs(names) do
+      local rows, p = rows_from(case.lines, { dialect = case.dialect })
+      local col = (name == "move_column_left") and 2 or 1
+      local out = ops[name](rows, col)
+      if out then
+        local text = table.concat(t.align(out, p.indent, { dialect = case.dialect }), "\n")
+        assert(
+          text:find("SPANNING", 1, true),
+          case.dialect .. " " .. name .. " lost the spanning cell:\n" .. text
+        )
+      end
     end
   end
 end
@@ -129,6 +192,99 @@ do
   local out = ops.move_column_right(rows, 1)
   assert(out[1].cells[1] == "b" and out[1].cells[2] == "a")
   assert(out[3].cells[1] == "2" and out[3].cells[2] == "1")
+end
+
+-- ---------------------------------------------------------------------------
+-- exchanging two columns is refused when a span reaches across exactly one
+-- of them, rather than reordering the rows that carry no span and leaving
+-- the table inconsistent with itself
+
+do
+  local cases = {
+    {
+      dialect = "rst-grid",
+      lines = {
+        "+------+------+------+",
+        "| aa   | bb   | cc   |",
+        "+------+------+------+",
+        "| SPANNING    | dd   |",
+        "+------+------+------+",
+      },
+    },
+    {
+      dialect = "rst-simple",
+      lines = {
+        "======  ======  ======",
+        "aa      bb      cc",
+        "SPANNING        dd",
+        "--------------  ------",
+        "ee      ff      gg",
+        "======  ======  ======",
+      },
+    },
+  }
+  for _, case in ipairs(cases) do
+    local rows, p = rows_from(case.lines, { dialect = case.dialect })
+    local before = table.concat(t.align(rows, p.indent, { dialect = case.dialect }), "\n")
+    assert(before:find("SPANNING", 1, true), case.dialect .. ": the span survives a plain render")
+    assert(
+      ops.move_column_right(rows, 2) == nil,
+      case.dialect .. ": the span covers column 2 but not 3"
+    )
+    assert(
+      ops.move_column_left(rows, 3) == nil,
+      case.dialect .. ": the same exchange asked for from the other side"
+    )
+    -- The span covers both 1 and 2, so exchanging them stays allowed.
+    local inside = assert(
+      ops.move_column_left(rows, 2),
+      case.dialect .. ": an exchange inside one span is allowed"
+    )
+    local text = table.concat(t.align(inside, p.indent, { dialect = case.dialect }), "\n")
+    assert(text:find("SPANNING", 1, true), case.dialect .. ": the span keeps its text:\n" .. text)
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- a row inserted from a border lands inside the table, not outside it
+
+do
+  local cases = {
+    {
+      dialect = "rst-grid",
+      lines = { "+---+---+", "| a | b |", "+---+---+" },
+    },
+    {
+      dialect = "rst-simple",
+      lines = { "===  ===", "a    b", "===  ===" },
+    },
+  }
+  for _, case in ipairs(cases) do
+    local rows, p = rows_from(case.lines, { dialect = case.dialect })
+    local o = { dialect = case.dialect }
+    for _, job in ipairs({
+      { "insert_row_above", 1 },
+      { "insert_row_below", #rows },
+    }) do
+      local out, at = ops[job[1]](rows, job[2], case.dialect)
+      assert(
+        out[1].sep and out[#out].sep,
+        case.dialect .. " " .. job[1] .. ": the table still starts and ends on a border"
+      )
+      assert(not out[at].sep, case.dialect .. " " .. job[1] .. ": the new row is a data row")
+      local back = assert(
+        t.parse(t.align(out, p.indent, o), 1, o),
+        case.dialect .. " " .. job[1] .. ": the result re-parses"
+      )
+      local n = 0
+      for _, r in ipairs(back.rows) do
+        if not r.sep then
+          n = n + 1
+        end
+      end
+      assert(n == 2, case.dialect .. " " .. job[1] .. ": the new row is in the table, got " .. n)
+    end
+  end
 end
 
 -- ---------------------------------------------------------------------------

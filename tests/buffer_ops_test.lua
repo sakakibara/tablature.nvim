@@ -403,5 +403,50 @@ do
   end)
 end
 
+-- ---------------------------------------------------------------------------
+-- The cursor follows a moved row / column, the way `org-table-move-row`
+-- and `org-table-move-column` end on the row or column they moved.
+-- Without that, pressing move twice acts on whichever row or column has
+-- slid under the stationary cursor and undoes the first press.
+
+do
+  local doc = { "| a1 | b1 | c1 |", "| a2 | b2 | c2 |", "| a3 | b3 | c3 |" }
+  with_win(doc, { 1, 2 }, function(buf)
+    assert(t.move_row_down(buf))
+    assert(vim.api.nvim_win_get_cursor(0)[1] == 2, "cursor followed the row down")
+    assert(t.move_row_down(buf))
+    local out = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    assert(out[3]:find("a1"), "twice down puts the row last:\n" .. table.concat(out, "\n"))
+    assert(vim.api.nvim_win_get_cursor(0)[1] == 3, "cursor followed the row again")
+  end)
+
+  with_win(doc, { 3, 2 }, function(buf)
+    assert(t.move_row_up(buf))
+    assert(vim.api.nvim_win_get_cursor(0)[1] == 2, "cursor followed the row up")
+    assert(t.move_row_up(buf))
+    local out = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    assert(out[1]:find("a3"), "twice up puts the row first:\n" .. table.concat(out, "\n"))
+    assert(vim.api.nvim_win_get_cursor(0)[1] == 1, "cursor followed the row again")
+  end)
+
+  with_win(doc, { 1, 2 }, function(buf)
+    assert(t.move_column_right(buf))
+    local out = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    assert(out[1]:find("b1 | a1"), "column moved right: " .. out[1])
+    assert(vim.api.nvim_win_get_cursor(0)[2] == 7, "cursor followed the column right")
+    assert(t.move_column_right(buf))
+    out = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    assert(out[1]:find("b1 | c1 | a1"), "twice right puts the column last: " .. out[1])
+  end)
+
+  with_win(doc, { 1, 7 }, function(buf)
+    assert(t.move_column_left(buf))
+    local out = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    assert(out[1]:find("b1 | a1"), "column moved left: " .. out[1])
+    assert(vim.api.nvim_win_get_cursor(0)[2] == 2, "cursor followed the column left")
+    assert(t.move_column_left(buf) == false, "the column is already first")
+  end)
+end
+
 io.write("tablature buffer ops ok\n")
 os.exit(0)

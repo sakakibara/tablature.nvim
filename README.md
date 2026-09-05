@@ -232,6 +232,23 @@ The `markdown` dialect follows GitHub Flavored Markdown:
 | x \| y | z |   one cell holding `x | y`
 ```
 
+### rst-simple blank lines
+
+A row of empty cells has nothing to print, so it is written as a
+whitespace-only line and read back as one, the way pandoc reads it. A `=`
+border followed by a blank line closes the table, so two simple tables a
+blank line apart stay two tables.
+
+### Tabs in rst tables
+
+An `rst-grid` or `rst-simple` cell holding a literal tab is read with the
+tab expanded to spaces at a stop of 8, counted from the column the tab
+occupies in the line. The character is ambiguous in the format itself --
+docutils reads it at a stop of 8 and pandoc at 4, so the two disagree about
+which cell the text after it belongs to -- and a stop-relative advance has
+no width of its own, so a table holding one never settles down. Expanding
+it resolves both. The other dialects keep a literal tab as it was written.
+
 `any` stands in for all of them, so it reads and writes org rules and
 markers, markdown delimiter colons, and asciidoc `|===` block delimiters.
 It is the dialect in force when `:TablatureRealign` runs in a buffer that
@@ -292,9 +309,11 @@ spelling out:
 
 - `move_row_up` / `move_row_down` swap the row with the line next to it
   whatever that line is, so in an org table a row and a rule trade places
-  and neither jumps over the other. The other dialects pin their rules and
-  borders, so a move that would cross one is refused. At the edge of a
-  table the move is refused too.
+  and neither jumps over the other. Markdown, jira and asciidoc pin their
+  rules and delimiters, so a move that would cross one is refused. In
+  `rst-grid` and `rst-simple` a border is not a row: a data row steps over
+  it to the next data row, and a move with the cursor on a border is
+  refused. At the edge of a table the move is refused too.
 - `delete_row` removes one row. In `rst-grid` and `rst-simple` a separator
   is a border drawn between rows rather than a row of its own, so a delete
   that would leave two borders touching collapses them into one — a doubled
@@ -304,13 +323,25 @@ spelling out:
   between the nearest rules above and below it. Other blocks, the header
   block included, keep their order. `opts.col` overrides the cursor's
   column.
+- The column operations carry a row's column grouping with them, so a cell
+  spanning several columns keeps the text it holds. `move_column_left` /
+  `move_column_right` are refused when a span in any row reaches across
+  exactly one of the two columns: there is no cell to exchange it with, and
+  moving the rows that carry no span would leave the table inconsistent
+  with itself. An exchange between two columns one span covers happens
+  inside that cell, so it stays allowed.
+- `insert_row_above` / `insert_row_below` put the new row inside the table.
+  In `rst-grid` and `rst-simple` the top and bottom borders are not rows to
+  put a row outside of, so an insertion from one lands just inside it.
 - `convert` re-states the header in the target's own idiom: an org or
   markdown rule, a `+===+===+` border for `rst-grid`, top / header /
   bottom borders for `rst-simple`, `||header||` for `jira`, and `|===`
-  delimiters with no rule row for `asciidoc`. A rule between two body rows
-  survives only into `org` and `rst-grid`, the dialects that can spell one.
-  Column spans cross into `rst-grid` and `rst-simple` and row spans into
-  `rst-grid`; every other target flattens them.
+  delimiters with no rule row for `asciidoc`. Markdown's delimiter always
+  follows the first data row, wherever the source drew its own rule. A rule
+  between two body rows survives only into `org` and `rst-grid`, the
+  dialects that can spell one. Column spans cross into `rst-grid` and
+  `rst-simple` and row spans into `rst-grid`; every other target flattens
+  them.
 
 ### Capabilities
 

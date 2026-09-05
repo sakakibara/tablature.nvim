@@ -60,6 +60,9 @@ local function move_target(rows, idx, dir, dialect)
     return nil
   end
   if borders_between_rows(dialect) then
+    if cur.sep then
+      return nil
+    end
     return next_data_index(rows, idx, dir)
   end
   if not nxt or nxt.block then
@@ -71,16 +74,32 @@ local function move_target(rows, idx, dir, dialect)
   return idx + dir
 end
 
-function M.insert_row_below(rows, idx)
-  local out = clone_rows(rows)
-  table.insert(out, idx + 1, empty_data_row(col_count(rows)))
-  return out
+-- With the cursor on a grid or simple table's top or bottom border, the
+-- insertion point is outside the table, where the new row is no longer
+-- part of it.
+local function inside_borders(rows, at, dialect)
+  if not borders_between_rows(dialect) then
+    return at
+  end
+  local lo = (rows[1] and rows[1].sep) and 2 or 1
+  local hi = (rows[#rows] and rows[#rows].sep) and #rows or #rows + 1
+  return math.max(lo, math.min(at, hi))
 end
 
-function M.insert_row_above(rows, idx)
+-- Both return the new rows and the index the new row sits at, which is not
+-- the requested one once it has been clamped.
+function M.insert_row_below(rows, idx, dialect)
+  local at = inside_borders(rows, idx + 1, dialect)
   local out = clone_rows(rows)
-  table.insert(out, idx, empty_data_row(col_count(rows)))
-  return out
+  table.insert(out, at, empty_data_row(col_count(rows)))
+  return out, at
+end
+
+function M.insert_row_above(rows, idx, dialect)
+  local at = inside_borders(rows, idx, dialect)
+  local out = clone_rows(rows)
+  table.insert(out, at, empty_data_row(col_count(rows)))
+  return out, at
 end
 
 -- A border that rules every column, as opposed to one carrying a span's
@@ -137,6 +156,8 @@ function M.delete_row(rows, idx, dialect)
   return out
 end
 
+-- Both return the new rows and the index the moved row now sits at, so a
+-- caller can follow it with the cursor.
 function M.move_row_up(rows, idx, dialect)
   local prev = move_target(rows, idx, -1, dialect)
   if not prev then
@@ -144,7 +165,7 @@ function M.move_row_up(rows, idx, dialect)
   end
   local out = clone_rows(rows)
   out[idx], out[prev] = out[prev], out[idx]
-  return out
+  return out, prev
 end
 
 function M.move_row_down(rows, idx, dialect)
@@ -154,16 +175,40 @@ function M.move_row_down(rows, idx, dialect)
   end
   local out = clone_rows(rows)
   out[idx], out[nxt] = out[nxt], out[idx]
-  return out
+  return out, nxt
+end
+
+-- `col_spans[c]` is how many columns the cell starting at c covers, and 0
+-- for a column some earlier cell covers. A column operation that edits
+-- `cells` alone leaves that map describing the old layout, and the
+-- emitters then walk past the cell holding the text.
+local function covering_cell(col_spans, col)
+  for c = col - 1, 1, -1 do
+    local sp = col_spans[c] or 0
+    if sp > 0 then
+      return c + sp > col and c or nil
+    end
+  end
+  return nil
+end
+
+local function plain_column(r, col)
+  return not r.col_spans or (r.col_spans[col] or 1) == 1
 end
 
 local function insert_column(rows, col)
   local out = clone_rows(rows)
   for _, r in ipairs(out) do
-    if r.block then
-      -- skip
-    else
+    if not r.block then
       table.insert(r.cells, col, "")
+      if r.col_spans then
+        local at = math.min(col, #r.col_spans + 1)
+        local owner = (r.col_spans[at] == 0) and covering_cell(r.col_spans, at) or nil
+        table.insert(r.col_spans, at, owner and 0 or 1)
+        if owner then
+          r.col_spans[owner] = r.col_spans[owner] + 1
+        end
+      end
     end
   end
   return out
@@ -181,31 +226,66 @@ function M.delete_column(rows, col)
   local out = clone_rows(rows)
   for _, r in ipairs(out) do
     if not r.block and r.cells[col] then
-      table.remove(r.cells, col)
+      local text = table.remove(r.cells, col)
+      if r.col_spans and r.col_spans[col] then
+        local span = table.remove(r.col_spans, col)
+        local owner = (span == 0) and covering_cell(r.col_spans, col) or nil
+        if owner then
+          r.col_spans[owner] = r.col_spans[owner] - 1
+        elseif span > 1 then
+          -- The cell still covers what is left of its span, so it keeps
+          -- its text rather than being deleted with the column.
+          r.col_spans[col] = span - 1
+          r.cells[col] = text
+        end
+      end
     end
   end
   return out
 end
 
+-- Any span still here covers both columns, so the exchange happens inside
+-- one cell and the row keeps its layout.
 local function swap_columns(rows, a, b)
   local out = clone_rows(rows)
   for _, r in ipairs(out) do
-    if not r.block and r.cells[a] and r.cells[b] then
+    if not r.block and r.cells[a] and r.cells[b] and plain_column(r, a) and plain_column(r, b) then
       r.cells[a], r.cells[b] = r.cells[b], r.cells[a]
     end
   end
   return out
 end
 
+-- A span reaching across exactly one of the two columns has no cell to
+-- exchange, and applying the move to the rows that do would leave the
+-- table inconsistent, so the whole operation is declined. A span covering
+-- both columns is an exchange inside itself and stays allowed.
+local function span_crosses(rows, a, b)
+  for _, r in ipairs(rows) do
+    if not r.block and r.col_spans then
+      for c, span in pairs(r.col_spans) do
+        if span > 1 then
+          local covers_a = a >= c and a < c + span
+          local covers_b = b >= c and b < c + span
+          if covers_a ~= covers_b then
+            return true
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
 function M.move_column_left(rows, col)
-  if col <= 1 then
+  if col <= 1 or span_crosses(rows, col, col - 1) then
     return nil
   end
   return swap_columns(rows, col, col - 1)
 end
 
 function M.move_column_right(rows, col)
-  if col >= col_count(rows) then
+  if col >= col_count(rows) or span_crosses(rows, col, col + 1) then
     return nil
   end
   return swap_columns(rows, col, col + 1)

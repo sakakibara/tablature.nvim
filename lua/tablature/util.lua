@@ -13,17 +13,105 @@ local function is_printable_ascii(s)
   return s:find("[^\32-\126]") == nil
 end
 
+-- `strdisplaywidth` is window-dependent: for a prefix that crosses the
+-- window width it adds a cell for a double-width character that would
+-- straddle the edge, so the same table aligns differently in a 60-column
+-- window than in a 120-column one. `nvim_strwidth` measures the text
+-- alone, but counts as one cell each control character that renders as a
+-- two-column `^X`; `s` never holds a tab here, so `%c` is exactly that set.
+local function cells_of(s)
+  if not (vim and vim.api and vim.api.nvim_strwidth) then
+    return #s
+  end
+  local w = vim.api.nvim_strwidth(s)
+  local i = s:find("%c")
+  while i do
+    w = w + 1
+    i = s:find("%c", i + 1)
+  end
+  return w
+end
+
+local function tabstop()
+  local ts = vim and vim.o and vim.o.tabstop
+  if type(ts) == "number" and ts > 0 then
+    return ts
+  end
+  return 8
+end
+
+-- Width of `s` rendered starting at display column `col`; a tab's width
+-- depends on where it starts.
+local function width_from(s, col)
+  if is_printable_ascii(s) then
+    return #s
+  end
+  if not s:find("\t", 1, true) then
+    return cells_of(s)
+  end
+  local ts = tabstop()
+  local w, i = 0, 1
+  while true do
+    local j = s:find("\t", i, true)
+    if not j then
+      return w + cells_of(s:sub(i))
+    end
+    w = w + cells_of(s:sub(i, j - 1))
+    w = w + ts - (col + w) % ts
+    i = j + 1
+  end
+end
+
 function M.display_width(s)
   if not s or s == "" then
     return 0
   end
-  if is_printable_ascii(s) then
-    return #s
+  return width_from(s, 0)
+end
+
+-- A tab is a stop-relative advance, so a cell holding one has no width of
+-- its own and an rst table never settles. The character is ambiguous in
+-- the format too -- docutils reads it at a stop of 8 and pandoc at 4 --
+-- so expanding it at 8 removes the ambiguity for both.
+local RST_TABSTOP = 8
+
+local function expand_tabs(s)
+  if not s or not s:find("\t", 1, true) then
+    return s
   end
-  if vim and vim.fn and vim.fn.strdisplaywidth then
-    return vim.fn.strdisplaywidth(s)
+  local out, col, i = {}, 0, 1
+  while true do
+    local j = s:find("\t", i, true)
+    if not j then
+      out[#out + 1] = s:sub(i)
+      break
+    end
+    local seg = s:sub(i, j - 1)
+    out[#out + 1] = seg
+    col = col + width_from(seg, col)
+    local pad = RST_TABSTOP - col % RST_TABSTOP
+    out[#out + 1] = string.rep(" ", pad)
+    col = col + pad
+    i = j + 1
   end
-  return #s
+  return table.concat(out)
+end
+
+function M.expand_tabs_lines(lines)
+  local out
+  for i = 1, #lines do
+    local l = lines[i]
+    if l and l:find("\t", 1, true) then
+      if not out then
+        out = {}
+        for k = 1, #lines do
+          out[k] = lines[k]
+        end
+      end
+      out[i] = expand_tabs(l)
+    end
+  end
+  return out or lines
 end
 
 function M.pad_to(s, w)
@@ -69,7 +157,7 @@ local line_key, line_ascii, line_starts, line_prefix
 local function is_ascii(s)
   if s ~= line_key then
     line_key = s
-    line_ascii = s:find("[^\1-\127]") == nil
+    line_ascii = is_printable_ascii(s)
     line_starts, line_prefix = nil, nil
   end
   return line_ascii
@@ -95,14 +183,26 @@ local function char_starts(s)
 end
 
 -- Char starts of the memoised line plus the display width of the prefix
--- ending at each of them. Combining marks and ZWJ sequences make a
--- per-character width sum wrong, so each prefix is measured whole.
+-- ending at each of them. Combining marks, ZWJ sequences and flag pairs
+-- make a per-character width sum wrong, so each prefix is measured from
+-- `anchor`, the latest character that did measure the same alone as it did
+-- in context and so is known to start a cluster of its own.
 local function prefix_widths(s)
   if not line_starts then
     local starts = char_starts(s)
-    local prefix = {}
-    for k = 1, #starts do
-      prefix[k] = M.display_width(s:sub(1, starts[k] - 1))
+    local prefix = { 0 }
+    local anchor, anchor_w = 1, 0
+    for k = 2, #starts do
+      local from, w_prev = starts[k - 1], prefix[k - 1]
+      local alone = w_prev + width_from(s:sub(from, starts[k] - 1), w_prev)
+      local w = alone
+      if anchor ~= from then
+        w = anchor_w + width_from(s:sub(anchor, starts[k] - 1), anchor_w)
+      end
+      prefix[k] = w
+      if w == alone then
+        anchor, anchor_w = from, w_prev
+      end
     end
     line_starts, line_prefix = starts, prefix
   end

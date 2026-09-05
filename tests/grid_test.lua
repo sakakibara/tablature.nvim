@@ -231,6 +231,39 @@ do
   assert(table.concat(out, "\n") == table.concat(out2, "\n"), "render is a fixpoint")
 end
 
+do
+  -- A row list with no cells still has to render as a table: `++` and `|`
+  -- are not one.
+  local out = t.align({ { cells = {}, sep = false } }, "", { dialect = "rst-grid" })
+  assert(t.parse(out, 2, { dialect = "rst-grid" }), "renders back: " .. table.concat(out, "\n"))
+  local two = t.align({ { cells = {}, sep = false }, { cells = {}, sep = false } }, "", {
+    dialect = "rst-grid",
+  })
+  assert(t.parse(two, 2, { dialect = "rst-grid" }), "renders back: " .. table.concat(two, "\n"))
+end
+
+do
+  -- Every segment of a row-span border may be open, leaving it with no
+  -- rule character at all. pandoc reads such a line as part of the table.
+  local grid = require("tablature.grid")
+  assert(grid._is_border_line("+      +"), "fully open single-column border")
+  assert(grid._is_border_line("+      +      +"), "fully open two-column border")
+  assert(grid._is_border_line("+      + still |"), "fully open border carrying span text")
+  assert(not grid._is_border_line("+++++"), "a run of `+` is a section underline, not a border")
+
+  local lines = { "+------+", "| a    |", "+      +", "| b    |", "+------+" }
+  for i = 1, #lines do
+    assert(t.parse(lines, i, { dialect = "rst-grid" }), "line " .. i .. " is part of the table")
+  end
+  local p = assert(t.parse(lines, 2, { dialect = "rst-grid" }))
+  assert(p.start_line == 1 and p.end_line == 5, "whole table claimed, got end " .. p.end_line)
+  local out = t.align(p.rows, p.indent, { dialect = "rst-grid" })
+  local p2 = assert(t.parse(out, 2, { dialect = "rst-grid" }))
+  local out2 = t.align(p2.rows, p2.indent, { dialect = "rst-grid" })
+  assert(table.concat(out, "\n") == table.concat(out2, "\n"), "render is a fixpoint")
+  assert(table.concat(out, "\n"):find("b", 1, true), "the row below the span survives")
+end
+
 -- ---------------------------------------------------------------------------
 -- cells past the canonical column grid widen the table instead of vanishing
 
@@ -283,6 +316,36 @@ do
       "row " .. i .. " spans " .. tostring(r.first_line) .. "-" .. tostring(r.last_line)
     )
   end
+end
+
+-- ---------------------------------------------------------------------------
+-- a tab is read at a stop of 8 and kept as the spaces it stood for, so the
+-- border it is measured against is where the text actually reaches
+
+do
+  local lines = {
+    "+-----------+---+",
+    "| ab\tcd  | q |",
+    "+-----------+---+",
+  }
+  -- The tab starts at column 4, two past the cell's own start, so it
+  -- advances four columns rather than six.
+  local p = assert(t.parse(lines, 2, { dialect = "rst-grid" }))
+  assert(p.rows[2].cells[1] == "ab    cd", "tab expanded: " .. vim.inspect(p.rows[2].cells[1]))
+  local out = t.align(p.rows, p.indent, { dialect = "rst-grid" })
+  for _, l in ipairs(out) do
+    assert(not l:find("\t", 1, true), "no tab reaches the output: " .. vim.inspect(l))
+  end
+  assert(
+    #out[1] == #out[2] and #out[2] == #out[3],
+    "border and row line up:\n" .. table.concat(out, "\n")
+  )
+  local p2 = assert(t.parse(out, 2, { dialect = "rst-grid" }))
+  assert(
+    table.concat(t.align(p2.rows, p2.indent, { dialect = "rst-grid" }), "\n")
+      == table.concat(out, "\n"),
+    "render is a fixpoint:\n" .. table.concat(out, "\n")
+  )
 end
 
 io.write("tablature grid ok\n")

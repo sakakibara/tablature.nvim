@@ -281,6 +281,21 @@ The `markdown` dialect follows GitHub Flavored Markdown:
     |:--|---|        b keeps its default alignment
     | x \| y | z |   one cell holding `x | y`
 <
+                                                 *tablature-rst-simple-blanks*
+A row of empty cells has nothing to print, so `rst-simple` writes it as a
+whitespace-only line and reads it back as one, the way pandoc reads it. A
+`=` border followed by a blank line closes the table, so two simple tables
+a blank line apart stay two tables.
+
+                                                          *tablature-rst-tabs*
+An rst-grid or rst-simple cell holding a literal tab is read with the tab
+expanded to spaces at a stop of 8, counted from the column the tab occupies
+in the line. The character is ambiguous in the format itself -- docutils
+reads it at a stop of 8 and pandoc at 4, so the two disagree about which
+cell the text after it belongs to -- and a stop-relative advance has no
+width of its own, so a table holding one never settles down. Expanding it
+resolves both. The other dialects keep a literal tab as it was written.
+
                                                      *tablature-any-alignment*
 `any` stands in for all of them, so it reads and writes org rules and
 markers, markdown delimiter colons, and asciidoc `|===` block delimiters.
@@ -329,6 +344,10 @@ isn't in a table.
 
 `tablature.insert_row_above()`                  *tablature.insert_row_above()*
 `tablature.insert_row_below()`                  *tablature.insert_row_below()*
+    Put an empty row next to the one at `line`. In rst-grid and
+    rst-simple the top and bottom borders are not rows to put a row
+    outside of, so an insertion from one lands just inside the table.
+
 `tablature.delete_row()`                              *tablature.delete_row()*
     Remove the row at `line`. In rst-grid and rst-simple a separator is
     a border drawn between rows rather than a row of its own, so a
@@ -340,16 +359,25 @@ isn't in a table.
 `tablature.move_row_down()`                        *tablature.move_row_down()*
     Swap the row with the line next to it, whatever that line is, the
     way `org-table-move-row` does: in an org table a row and a rule
-    trade places and neither jumps over the other. Dialects that pin
-    their rules and borders (markdown, jira, asciidoc, rst-grid,
-    rst-simple) refuse a move that would cross one, as does a move off
-    the end of the table.
+    trade places and neither jumps over the other. Markdown, jira and
+    asciidoc pin their rules and delimiters and refuse a move that
+    would cross one. In rst-grid and rst-simple a border is not a row:
+    a data row steps over it to the next data row, and a move with the
+    cursor on a border is refused. A move off the end of the table is
+    refused too.
 
 `tablature.insert_column_left()`              *tablature.insert_column_left()*
 `tablature.insert_column_right()`            *tablature.insert_column_right()*
 `tablature.delete_column()`                        *tablature.delete_column()*
 `tablature.move_column_left()`                  *tablature.move_column_left()*
 `tablature.move_column_right()`                *tablature.move_column_right()*
+    Each carries a row's column grouping with it, so a cell spanning
+    several columns keeps the text it holds. The two move functions are
+    refused when a span in any row reaches across exactly one of the
+    two columns: there is no cell to exchange it with, and moving the
+    rows that carry no span would leave the table inconsistent with
+    itself. An exchange between two columns one span covers happens
+    inside that cell, so it stays allowed.
 
 `tablature.sort()`                                          *tablature.sort()*
     Order the run of data rows containing `line` — the rows between
@@ -368,11 +396,12 @@ isn't in a table.
     Re-state the table in `target_dialect`, header included: an org or
     markdown rule row, a `+===+===+` border for rst-grid, top / header
     / bottom borders for rst-simple, a doubled-pipe header row for
-    jira, and `|===` delimiters with no rule row for asciidoc. A rule
-    between two body rows survives only into org and rst-grid, the
-    dialects that can spell one. Column spans cross into rst-grid and
-    rst-simple and row spans into rst-grid; every other target
-    flattens them.
+    jira, and `|===` delimiters with no rule row for asciidoc.
+    Markdown's delimiter always follows the first data row, wherever
+    the source drew its own rule. A rule between two body rows
+    survives only into org and rst-grid, the dialects that can spell
+    one. Column spans cross into rst-grid and rst-simple and row spans
+    into rst-grid; every other target flattens them.
 
 `tablature.import_csv()`                              *tablature.import_csv()*
     Insert `path` as a table at `line`. `opts.dialect` names the
@@ -563,6 +592,11 @@ Several layers of optimisation:
 - ASCII fast-path for cell width math (byte length, skipping
   |strdisplaywidth()|). CJK and emoji still go through
   |strdisplaywidth()| for correctness.
+- Display-column addressing of a non-ASCII line accumulates each
+  character's width onto the one before it, re-measuring from the
+  start of the cluster only where a character joins the one before
+  it. A cell of 16,000 CJK characters parses in ~12 ms rather than
+  ~3.9 s.
 - Single-pass column-count + width in |tablature.align()|. Replaces
   three iterations over rows with one.
 - Byte-level cell splitting instead of `gmatch`-based pattern

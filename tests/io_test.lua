@@ -55,6 +55,17 @@ do
   assert(text:find('"bob, the builder",22'), "comma quoted: " .. text)
 end
 
+-- A bare CR ends a record for a reader, so RFC 4180 quotes it; python's
+-- csv module writes `x,"\r"` and reads the field back whole.
+do
+  local rows = { { cells = { "x", "\r" } }, { cells = { "y", "z" } } }
+  local text = io_mod.to_csv(rows, { delim = "," })
+  assert(text == 'x,"\r"\ny,z', "CR quoted: " .. vim.inspect(text))
+  local back = io_mod.parse_csv(text, { delim = "," })
+  assert(back[1][2] == "\r", "CR survives the round trip: " .. vim.inspect(back))
+  assert(back[2][1] == "y" and back[2][2] == "z", "the next record is intact")
+end
+
 -- ---------------------------------------------------------------------------
 -- convert: org → markdown
 
@@ -311,6 +322,35 @@ do
   assert(md[2]:match("^|%-"), "the delimiter follows the header: " .. md[2])
   for i = 3, #md do
     assert(not md[i]:match("^|%-"), "no rule between body rows: " .. md[i])
+  end
+end
+
+-- Markdown puts its delimiter on line two whatever the source did with its
+-- own rules; anywhere else pandoc reads the result as a paragraph.
+do
+  local cases = {
+    { "| a | b |", "| c | d |", "|---+---|", "| e | f |" },
+    { "| a | b |", "| c | d |" },
+    { "| a | b |", "|---+---|", "| c | d |", "|---+---|", "| e | f |" },
+    { "| a | b |" },
+  }
+  for _, lines in ipairs(cases) do
+    local p = assert(t.parse(lines, 1, { dialect = "org" }))
+    local md = io_mod.convert(p, "markdown")
+    assert(md[2] and md[2]:match("^|%s*%-"), "delimiter on line two: " .. table.concat(md, "\n"))
+    for i = 3, #md do
+      assert(not md[i]:match("^|%s*%-+%s*|"), "no other rule: " .. table.concat(md, "\n"))
+    end
+    local back = assert(t.parse(md, 1, { dialect = "markdown" }))
+    assert(back.rows[2].sep, "the delimiter reads back as a separator")
+    local seen = table.concat(md, "\n")
+    for _, r in ipairs(p.rows) do
+      if not r.sep then
+        for _, c in ipairs(r.cells) do
+          assert(c == "" or seen:find(c, 1, true), "cell " .. c .. " survives: " .. seen)
+        end
+      end
+    end
   end
 end
 

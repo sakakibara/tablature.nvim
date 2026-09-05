@@ -183,16 +183,18 @@ function M.in_table(bufnr, line, opts) -- luacheck: no unused args
     return true
   end
   -- rst-simple: cursor may be on a data row inside a `=====` band. Walk
-  -- up at most 50 lines for a separator; bail on blank/eof.
-  for off = 1, 50 do
-    local up = vim.api.nvim_buf_get_lines(bufnr, line - 1 - off, line - off, false)[1]
-    if not up or up:match("^%s*$") then
-      break
-    end
-    if simple._is_separator_line(up) then
+  -- up at most 50 lines for a separator, deciding what a blank line means
+  -- with the same rule the parser uses so the two cannot disagree.
+  local from = math.max(1, line - 50)
+  local win = vim.api.nvim_buf_get_lines(bufnr, from - 1, line, false)
+  for i = line - from + 1, 1, -1 do
+    if simple._is_separator_line(win[i]) then
       return true
     end
-    if pipe._is_table_line(up) or grid._is_border_line(up) then
+    if pipe._is_table_line(win[i]) or grid._is_border_line(win[i]) then
+      return false
+    end
+    if not simple._is_potential_data_line(win, i) then
       return false
     end
   end
@@ -586,10 +588,14 @@ local function data_ordinal(rows, idx)
   return n
 end
 
--- Park the cursor on the first cell of the `ordinal`th data row of the
--- table at `anchor`, re-reading it so the row's buffer lines are current.
-local function goto_data_row(bufnr, anchor, opts, ordinal)
+-- Park the cursor on cell `cell` (default the first) of the `ordinal`th
+-- data row of the table at `anchor`, re-reading it so the row's buffer
+-- lines are current.
+local function goto_data_row(bufnr, anchor, opts, ordinal, cell)
   bufnr = resolve_buf(bufnr)
+  if vim.api.nvim_get_current_buf() ~= bufnr then
+    return
+  end
   local total = vim.api.nvim_buf_line_count(bufnr)
   local t = parse_buffer(bufnr, math.max(1, math.min(anchor, total)), opts)
   if not t then
@@ -606,14 +612,32 @@ local function goto_data_row(bufnr, anchor, opts, ordinal)
     end
   end
   local lines = vim.api.nvim_buf_get_lines(bufnr, t.start_line - 1, t.end_line, false)
-  set_cursor(bufnr, row_lnum(t, idx), cell_content_col(t, lines, idx, 1))
+  set_cursor(bufnr, row_lnum(t, idx), cell_content_col(t, lines, idx, cell or 1))
+end
+
+-- Park the cursor on cell `cell` of whatever row of the table at `anchor`
+-- holds line `lnum`.  Used by the column ops, which leave every row where
+-- it was and only shift the cursor sideways onto the moved column.
+local function goto_cell_on_line(bufnr, anchor, opts, lnum, cell)
+  bufnr = resolve_buf(bufnr)
+  if vim.api.nvim_get_current_buf() ~= bufnr then
+    return
+  end
+  local total = vim.api.nvim_buf_line_count(bufnr)
+  local t = parse_buffer(bufnr, math.max(1, math.min(anchor, total)), opts)
+  if not t then
+    return
+  end
+  local idx = row_at(t, math.max(1, math.min(lnum, total)))
+  local lines = vim.api.nvim_buf_get_lines(bufnr, t.start_line - 1, t.end_line, false)
+  set_cursor(bufnr, row_lnum(t, idx), cell_content_col(t, lines, idx, cell))
 end
 
 function M.insert_row_below(bufnr, line, opts)
   local target
-  local ok, t = apply_op(bufnr, line, opts, function(rows, ri)
-    local out = ops.insert_row_below(rows, ri)
-    target = data_ordinal(out, ri + 1)
+  local ok, t = apply_op(bufnr, line, opts, function(rows, ri, _, dialect)
+    local out, at = ops.insert_row_below(rows, ri, dialect)
+    target = data_ordinal(out, at)
     return out
   end)
   if ok and t and target then
@@ -624,9 +648,9 @@ end
 
 function M.insert_row_above(bufnr, line, opts)
   local target
-  local ok, t = apply_op(bufnr, line, opts, function(rows, ri)
-    local out = ops.insert_row_above(rows, ri)
-    target = data_ordinal(out, ri)
+  local ok, t = apply_op(bufnr, line, opts, function(rows, ri, _, dialect)
+    local out, at = ops.insert_row_above(rows, ri, dialect)
+    target = data_ordinal(out, at)
     return out
   end)
   if ok and t and target then
@@ -643,20 +667,29 @@ function M.delete_row(bufnr, line, opts)
   )
 end
 
+-- The cursor follows the row it moved, as `org-table-move-row` does.
+local function move_row(bufnr, line, opts, op)
+  local target, cell
+  local ok, t = apply_op(bufnr, line, opts, function(rows, ri, ci, dialect)
+    local out, dest = op(rows, ri, dialect)
+    if out then
+      target = data_ordinal(out, dest)
+      cell = ci
+    end
+    return out
+  end)
+  if ok and t and target then
+    goto_data_row(bufnr, t.start_line, opts, target, cell)
+  end
+  return ok
+end
+
 function M.move_row_up(bufnr, line, opts)
-  return (
-    apply_op(bufnr, line, opts, function(rows, ri, _, dialect)
-      return ops.move_row_up(rows, ri, dialect)
-    end)
-  )
+  return move_row(bufnr, line, opts, ops.move_row_up)
 end
 
 function M.move_row_down(bufnr, line, opts)
-  return (
-    apply_op(bufnr, line, opts, function(rows, ri, _, dialect)
-      return ops.move_row_down(rows, ri, dialect)
-    end)
-  )
+  return move_row(bufnr, line, opts, ops.move_row_down)
 end
 
 function M.insert_column_left(bufnr, line, opts)
@@ -683,20 +716,28 @@ function M.delete_column(bufnr, line, opts)
   )
 end
 
+-- The cursor follows the column it moved, as `org-table-move-column` does.
+local function move_column(bufnr, line, opts, op, step)
+  local target
+  local ok, t = apply_op(bufnr, line, opts, function(rows, _, ci)
+    local out = op(rows, ci or 1)
+    if out then
+      target = (ci or 1) + step
+    end
+    return out
+  end)
+  if ok and t and target then
+    goto_cell_on_line(bufnr, t.start_line, opts, line or vim.fn.line("."), target)
+  end
+  return ok
+end
+
 function M.move_column_left(bufnr, line, opts)
-  return (
-    apply_op(bufnr, line, opts, function(rows, _, ci)
-      return ops.move_column_left(rows, ci or 1)
-    end)
-  )
+  return move_column(bufnr, line, opts, ops.move_column_left, -1)
 end
 
 function M.move_column_right(bufnr, line, opts)
-  return (
-    apply_op(bufnr, line, opts, function(rows, _, ci)
-      return ops.move_column_right(rows, ci or 1)
-    end)
-  )
+  return move_column(bufnr, line, opts, ops.move_column_right, 1)
 end
 
 -- Sort the contiguous run of data rows containing `line` by the column
@@ -750,11 +791,11 @@ function M.cr(bufnr, opts)
     row_idx = find_data_row(t.rows, row_idx, 1) or find_data_row(t.rows, row_idx, -1) or row_idx
   end
 
-  local new_rows = ops.insert_row_below(t.rows, row_idx)
+  local new_rows, at = ops.insert_row_below(t.rows, row_idx, t.dialect)
   local sub_opts = setmetatable({ dialect = t.dialect }, { __index = opts })
   local new_lines = M.align(new_rows, t.indent, sub_opts)
   vim.api.nvim_buf_set_lines(bufnr, t.start_line - 1, t.end_line, false, new_lines)
-  goto_data_row(bufnr, t.start_line, opts, data_ordinal(new_rows, row_idx + 1))
+  goto_data_row(bufnr, t.start_line, opts, data_ordinal(new_rows, at))
   return true
 end
 

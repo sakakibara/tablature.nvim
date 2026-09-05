@@ -33,7 +33,14 @@ local byte_at, display_at, slice, char_at = U.byte_at, U.display_at, U.slice, U.
 -- Line classification
 
 local function is_border_line(s)
-  if not s or not s:match("^%s*%+") or not s:find("[-=]") then
+  if not s then
+    return false
+  end
+  -- A row-span border whose every segment is open carries no rule at all,
+  -- so the only `+`-anchored run to turn away is one of nothing but `+`,
+  -- which is a section underline.
+  local edge = s:match("^%s*(%+[%-=+ ]*%+)")
+  if not edge or not edge:find("[-= ]") then
     return false
   end
   if s:match("^%s*%+[%-=+ ]*%+%s*$") then
@@ -222,6 +229,7 @@ function M.parse(buf_lines, line, opts)
   if line < 1 or line > #buf_lines then
     return nil
   end
+  buf_lines = U.expand_tabs_lines(buf_lines)
   if not M.is_table_line(buf_lines[line]) then
     return nil
   end
@@ -507,7 +515,9 @@ function M.align(rows, indent, opts)
       n_cols = math.max(n_cols or 0, #r.cells)
     end
   end
-  n_cols = n_cols or 1
+  if not n_cols or n_cols < 1 then
+    n_cols = 1
+  end
   local widths = widths_of(rows, n_cols)
 
   local out = {}
