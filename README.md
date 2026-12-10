@@ -34,6 +34,18 @@ RST grid, and RST simple formats.
 - Neovim **0.9+** (uses `nvim_open_win` `title` option for the cell
   editor)
 
+## Compatibility
+
+tablature supports Neovim 0.9 and newer. CI tests the oldest supported
+release (0.9.5), 0.10.4, the current stable release, and nightly; nightly
+is tested but not supported.
+
+tablature has no releases: `main` is the contract. Commit subjects follow
+[Conventional Commits](https://www.conventionalcommits.org/), and a change
+that breaks a documented command, option, default, or function is marked
+with `!` (for example `fix(ops)!:`); its commit message says how to
+migrate.
+
 ## Install
 
 ### With [lazy.nvim](https://github.com/folke/lazy.nvim)
