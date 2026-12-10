@@ -109,11 +109,13 @@ do
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, huge)
 
-  local t0 = vim.uv.hrtime()
+  -- nvim 0.9: delete when 0.9 leaves the range.
+  local uv = vim.uv or vim.loop
+  local t0 = uv.hrtime()
   for _ = 1, 1000 do
     t.in_table(buf, 1) -- not in a table
   end
-  local elapsed_ms = (vim.uv.hrtime() - t0) / 1e6
+  local elapsed_ms = (uv.hrtime() - t0) / 1e6
   assert(
     elapsed_ms < 200,
     "1000 in_table() calls on a non-table line in a 5k-line buffer took "
