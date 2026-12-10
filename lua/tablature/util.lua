@@ -17,17 +17,25 @@ end
 -- window width it adds a cell for a double-width character that would
 -- straddle the edge, so the same table aligns differently in a 60-column
 -- window than in a 120-column one. `nvim_strwidth` measures the text
--- alone, but counts as one cell each control character that renders as a
--- two-column `^X`; `s` never holds a tab here, so `%c` is exactly that set.
+-- alone, but before Neovim 0.13 counts as one cell each control character
+-- that renders as a two-column `^X`; `s` never holds a tab here, so `%c` is
+-- exactly that set.
+-- nvim 0.12: delete when 0.12 leaves the range.
+local controls_undercounted
 local function cells_of(s)
   if not (vim and vim.api and vim.api.nvim_strwidth) then
     return #s
   end
   local w = vim.api.nvim_strwidth(s)
-  local i = s:find("%c")
-  while i do
-    w = w + 1
-    i = s:find("%c", i + 1)
+  if controls_undercounted == nil then
+    controls_undercounted = vim.api.nvim_strwidth("\1") == 1
+  end
+  if controls_undercounted then
+    local i = s:find("%c")
+    while i do
+      w = w + 1
+      i = s:find("%c", i + 1)
+    end
   end
   return w
 end
